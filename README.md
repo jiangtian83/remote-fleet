@@ -9,6 +9,32 @@
 
 ---
 
+## 界面预览
+
+**远程控制** —— 浏览器里直接操作对方桌面；画质、剪贴板、传文件、全屏都在一条工具栏里，画面右下角提示剪贴板已同步。
+
+![远程控制：正在操控另一台电脑，截图已同步到被控端剪贴板并直接粘贴](docs/screenshots/02-remote-control.jpg)
+
+| 设备页（只有「设备」「文件」两个页签） | 文件互读（只读浏览对方共享目录） |
+|---|---|
+| ![设备页：局域网自动发现的两台电脑，6 位连接码](docs/screenshots/01-devices.jpg) | ![文件页：浏览对方共享目录，可预览可下载](docs/screenshots/03-files.jpg) |
+
+**任意文件在线预览** —— 点一下就看，不用下载、不用装 Office：
+
+| Word（.docx） | Excel（.xlsx，多工作表） |
+|---|---|
+| ![Word 在线预览：标题、表格、内嵌图片](docs/screenshots/04-preview-docx.jpg) | ![Excel 在线预览：日期格式、合计行](docs/screenshots/05-preview-xlsx.jpg) |
+
+| PPT（.pptx，按页渲染） | 视频（自动识别音轨并说明为什么没声音） |
+|---|---|
+| ![PPT 在线预览：逐页标题、要点、配图](docs/screenshots/06-preview-pptx.jpg) | ![视频在线预览：提示源文件没有音轨](docs/screenshots/07-preview-video.jpg) |
+
+**被控端一定看得见** —— 谁在连、连了多久都显示在屏幕上，可收起成小图标，也能一键断开或连按 3 次 Esc 强制断开。
+
+![被控端浮窗：另一台电脑正在控制本机 00:01](docs/screenshots/08-guard.jpg)
+
+---
+
 ## 核心功能
 
 | # | 功能 | 说明 |
