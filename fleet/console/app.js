@@ -1,0 +1,1359 @@
+// Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
+import { openPreview } from './viewer.js';
+const $ = id => document.getElementById(id);
+const els = {
+  verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'),
+  selfName: $('selfName'), selfMeta: $('selfMeta'), selfCode: $('selfCode'), selfState: $('selfState'),
+  copyCodeBtn: $('copyCodeBtn'), tempCodeRow: $('tempCodeRow'), tempBtn: $('tempBtn'), revokeTempBtn: $('revokeTempBtn'), rotateBtn: $('rotateBtn'),
+  ctrlBanner: $('ctrlBanner'), ctrlBannerText: $('ctrlBannerText'), ctrlBannerSub: $('ctrlBannerSub'), kickBtn: $('kickBtn'), queueNote: $('queueNote'),
+  optBlock: $('optBlock'), optViewOnly: $('optViewOnly'), optRelay: $('optRelay'), optIdle: $('optIdle'), saveIdleBtn: $('saveIdleBtn'),
+  optAutoUpdate: $('optAutoUpdate'), updCur: $('updCur'), updState: $('updState'), updCheckBtn: $('updCheckBtn'), updNote: $('updNote'),
+  optAllow: $('optAllow'), saveAllowBtn: $('saveAllowBtn'), optPublic: $('optPublic'), savePublicBtn: $('savePublicBtn'),
+  manualAddr: $('manualAddr'), manualBtn: $('manualBtn'), auditList: $('auditList'),
+  grid: $('grid'), empty: $('empty'), peerHint: $('peerHint'), overview: $('overview'),
+  session: $('session'), stage: $('stage'), screen: $('screen'), ime: $('ime'), hint: $('hint'),
+  sessionTitle: $('sessionTitle'), sessionMeta: $('sessionMeta'), badgePath: $('badgePath'), badgeViewOnly: $('badgeViewOnly'),
+  stats: $('stats'), backBtn: $('backBtn'), releaseBtn: $('releaseBtn'), qualityBtn: $('qualityBtn'), viewOnlyBtn: $('viewOnlyBtn'),
+  diagBtn: $('diagBtn'), diagPanel: $('diagPanel'), clipBtn: $('clipBtn'), clipSyncChk: $('clipSyncChk'),
+  uploadBtn: $('uploadBtn'), filesBtn: $('filesBtn'), filesPanel: $('filesPanel'), fileInput: $('fileInput'),
+  displaySel: $('displaySel'), maxBtn: $('maxBtn'), fsExit: $('fsExit'),
+  queueBox: $('queueBox'), queueText: $('queueText'), queueCancel: $('queueCancel'), reconnBox: $('reconnBox'),
+  dropHint: $('dropHint'), uploadBar: $('uploadBar'), uploadFill: $('uploadFill'), uploadText: $('uploadText'),
+  codeModal: $('codeModal'), codeTarget: $('codeTarget'), codeInput: $('codeInput'), codeCancel: $('codeCancel'), codeOk: $('codeOk'),
+  toast: $('toast'),
+  tabDevices: $('tabDevices'), tabFiles: $('tabFiles'), navSettings: $('navSettings'),
+  settingsPanel: $('settingsPanel'), settingsBackdrop: $('settingsBackdrop'), settingsClose: $('settingsClose'),
+  codeModalTitle: $('codeModalTitle'), codeModalDesc: $('codeModalDesc'),
+  filesView: $('filesView'), fileShareChk: $('fileShareChk'), filesRefresh: $('filesRefresh'),
+  fileDevices: $('fileDevices'), myDiskList: $('myDiskList'),
+  shareCrumb: $('shareCrumb'), shareStat: $('shareStat'), shareList: $('shareList')
+};
+let codePurpose = 'control';
+
+let sock = null;
+let self = null;
+let settings = {};
+let updateInfo = null;
+let peers = [];
+let controller = { state: 'idle' };
+let codes = { code: '', temp: [] };
+let session = null;          // 最近一次 session 事件（合并）
+let pendingPeer = null;      // 正在连接/接管的设备
+let composing = false;
+let lastMove = 0;
+let lastGridSig = '';
+let lastAuditFetch = 0;
+let lastFrameAt = 0;
+let frameCount = 0;
+let fpsFrames = [];
+let diagOn = false;
+let trusted = [];
+try { trusted = JSON.parse(localStorage.getItem('rf_trusted') || '[]'); } catch { trusted = []; }
+function saveTrusted() { try { localStorage.setItem('rf_trusted', JSON.stringify(trusted)); } catch {} }
+const frameSize = new Map();
+const pressedKeys = new Set();
+
+function toast(text, err = false) {
+  els.toast.textContent = text;
+  els.toast.classList.remove('hidden', 'err');
+  if (err) els.toast.classList.add('err');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => els.toast.classList.add('hidden'), 3600);
+}
+function sendCmd(action, payload = {}) {
+  if (sock && sock.readyState === 1) sock.send(JSON.stringify({ type: 'cmd', action, ...payload }));
+}
+function postJson(url, body) {
+  return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(async res => { const data = await res.json().catch(() => ({})); return { ok: res.ok && data.ok !== false, status: res.status, ...data }; })
+    .catch(err => ({ ok: false, error: err.message }));
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const fmtSize = n => n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : n + ' B';
+const fmtDur = ms => { const s = Math.max(0, Math.round((ms || 0) / 1000)); return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
+const REASON_TEXT = {
+  'released-by-user': '主动释放', 'released-by-controller': '控制端释放', 'kicked-by-local': '被控端断开',
+  'idle-timeout': '无操作超时', 'blocked-by-switch': '被禁止接管', 'link-closed': '连接断开'
+};
+const STATE_TEXT = { idle: '空闲', controlled: '被控中', controlling: '操控中', offline: '离线' };
+
+// ---------- 后端通道 ----------
+function connectBackend() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const s = new WebSocket(`${proto}://${location.host}/console`);
+  sock = s;
+  s.onopen = () => { if (sock === s) syncAudit(true); };
+  s.onmessage = ev => {
+    if (sock !== s) return;
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    if (m && typeof m.type === 'string') handleServerMessage(m);
+  };
+  s.onclose = () => {
+    if (sock !== s) return;
+    sock = null;
+    setTimeout(connectBackend, 1200);
+  };
+  s.onerror = () => {};
+}
+
+function handleServerMessage(m) {
+  switch (m.type) {
+    case 'init':
+      self = m.self; settings = m.settings || {}; peers = m.peers || []; controller = m.controller || controller;
+      updateInfo = self.update || updateInfo;
+      renderSelf(); renderSettings(); renderUpdate(); renderPeers();
+      break;
+    case 'state':
+      self = m.self; settings = m.settings || settings; peers = m.peers || []; controller = m.controller || controller;
+      if (m.codes) codes = m.codes;
+      if (self.update) updateInfo = self.update;
+      renderSelf(); renderSettings(); renderUpdate(); renderPeers();
+      if (isFilesOpen()) renderFileDevices();
+      if (session && controller.state === 'idle' && session.status !== 'connecting') closeSessionUI(false);
+      break;
+    case 'update':
+      if (m.update) { updateInfo = m.update; renderUpdate(); }
+      break;
+    case 'session':
+      if (m.peer) pendingPeer = { ...(pendingPeer || {}), ...m.peer };
+      renderSession(m);
+      break;
+    case 'frame':
+      renderFrame(m);
+      break;
+    case 'ended':
+      onSessionEnded(m);
+      break;
+    case 'toast':
+      toast(m.message, !!m.err);
+      break;
+    case 'trusted':
+      if (m.peerId && !trusted.includes(m.peerId)) { trusted.push(m.peerId); saveTrusted(); }
+      break;
+    case 'upload_started':
+      upload.activeId = m.id;
+      if (upload.waiters.length) { upload.waiters.splice(0).forEach(r => r(m.id)); }
+      break;
+    case 'files':
+      renderFiles(m.list || []);
+      break;
+    case 'file_progress':
+      if (upload.activeId === m.id && m.total) {
+        const pct = Math.round((m.received / m.total) * 100);
+        showUploadBar(pct, `上传中… ${pct}%`);
+      }
+      break;
+    case 'file_done':
+      if (upload.activeId === m.id || upload.activeName) {
+        showUploadBar(100, `完成：${m.name}`);
+        setTimeout(() => els.uploadBar.classList.add('hidden'), 2200);
+        upload.activeId = null;
+        toast(`文件已保存到被控端 received/${m.name}（${fmtSize(m.size)}）`);
+      }
+      break;
+    case 'file_error':
+      toast(`文件传输失败：${m.error || '未知错误'}`, true);
+      els.uploadBar.classList.add('hidden'); upload.activeId = null; download.current = null;
+      break;
+    case 'download_started':
+      download.current = { id: m.id, name: m.name, chunks: [], bytes: 0, size: 0 };
+      break;
+    case 'file_data':
+      onFileData(m);
+      break;
+    case 'clip':
+      if (session && (session.clipSync || session.clipAuto)) applyRemoteClipboard(m);
+      break;
+    case 'clip_pushed':
+      break;
+  }
+}
+
+function onSessionEnded(m) {
+  const err = !['released-by-user', 'released-by-controller'].includes(m.reason);
+  closeSessionUI(true);
+  if (m.message) toast(m.message, err && m.reason !== 'idle-timeout');
+  else if (m.reason === 'idle-timeout') toast(m.message || '长时间无操作，已自动释放控制');
+  const peer = peers.find(p => p.id === m.peerId);
+  if (m.needCode && peer) setTimeout(() => openCodeModal(peer), 150);
+  syncAudit(true);
+}
+
+// ---------- 本机信息与安全开关 ----------
+function renderSelf() {
+  if (!self) return;
+  els.verTag.textContent = 'v' + (self.version || '').replace(/^peer-/, '');
+  if (updateInfo && updateInfo.available) {
+    els.verTag.classList.add('warn');
+    els.verTag.title = `发现新版本 ${updateInfo.latest}${updateInfo.auto ? '，空闲时自动安装' : '，可在设置里更新'}`;
+  } else {
+    els.verTag.classList.remove('warn');
+    els.verTag.title = '当前版本';
+  }
+  els.selfName.textContent = self.name;
+  els.selfMeta.textContent = `${self.os}/${self.arch} · ${self.screen?.width || '?'}×${self.screen?.height || '?'} · 端口 ${self.port} · ID ${String(self.deviceId || '').slice(0, 8)}`;
+  els.selfCode.textContent = codes.code || self.code || '------';
+  const temps = (codes.temp || []).length ? codes.temp : (self.tempCodes || []);
+  if (temps.length) {
+    els.tempCodeRow.classList.remove('hidden');
+    els.tempCodeRow.innerHTML = temps.map(t => {
+      const left = Math.max(0, Math.round((t.exp - Date.now()) / 60000));
+      return `临时码 <b>${t.code}</b>（约 ${left} 分钟后失效）`;
+    }).join(' · ');
+  } else els.tempCodeRow.classList.add('hidden');
+  const parts = [];
+  if (self.state === 'controlled') parts.push('本机正被远程控制中');
+  else if (self.state === 'controlling') parts.push(`正在操控：${self.controlling?.targetName || '其他设备'}`);
+  else parts.push(self.blockInbound ? '空闲（已禁止远程接管）' : '空闲：可被控制，也可接管其他设备');
+  parts.push(self.fileShare === false ? '文件互读：关' : '文件互读：开（已配对电脑可只读看本机磁盘）');
+  if (self.relay) parts.push('中继：开');
+  if (self.hub && self.hub !== self.deviceId) parts.push('中继线路已接入');
+  els.selfState.textContent = parts.join(' · ');
+  els.selfState.className = 'self-state' + (self.state === 'idle' ? '' : ' ' + (self.state === 'controlled' ? 'busy' : 'ctrl'));
+  els.stateDot.className = 'dot' + (self.state === 'controlled' ? ' busy' : self.state === 'controlling' ? ' ctrl' : ' on');
+  els.stateText.textContent = self.state === 'controlled' ? '本机被控中' : self.state === 'controlling' ? '正在操控其他设备' : '空闲';
+  // 被控横幅
+  if (self.state === 'controlled' && self.controlled) {
+    els.ctrlBanner.classList.remove('hidden');
+    els.ctrlBannerText.textContent = `${self.controlled.name} 正在控制本机`;
+    els.ctrlBannerSub.textContent = `已连 ${fmtDur(Date.now() - self.controlled.since)} · 路径 ${self.controlled.path === 'relay' ? '中继' : self.controlled.path === 'lan' ? '局域网' : '直连'}${self.controlled.viewOnly ? ' · 仅查看' : ''}`;
+  } else els.ctrlBanner.classList.add('hidden');
+  if (self.state === 'controlled' && self.queue) {
+    els.queueNote.classList.remove('hidden');
+    els.queueNote.textContent = `另有 ${self.queue} 台设备正在排队等待接管`;
+  } else els.queueNote.classList.add('hidden');
+}
+let settingsRendered = false;
+function renderSettings() {
+  const s = settings || {};
+  if (!settingsRendered) {
+    els.optBlock.checked = !!s.blockInbound;
+    els.optViewOnly.checked = !!s.viewOnly;
+    els.optRelay.checked = !!s.relay;
+    els.optIdle.value = Math.max(1, Math.round((s.idleTimeoutMs || 600000) / 60000));
+    els.optAllow.value = (s.allowList || []).join(', ');
+    els.optPublic.value = s.publicAddr || '';
+    settingsRendered = true;
+  }
+}
+
+// ---------- 软件更新状态 ----------
+function renderUpdate() {
+  const u = updateInfo;
+  if (!els.updCur) return;
+  const cur = (u && u.current) || (self && self.version) || '';
+  els.updCur.textContent = cur || '…';
+  const auto = !!(settings || {}).autoUpdate && ((settings || {}).autoUpdate !== false);
+  if (els.optAutoUpdate) els.optAutoUpdate.checked = settings.autoUpdate !== false;
+  let stateText = '尚未检查', cls = '', note = '', btnText = '检查更新', btnDisabled = false;
+  if (u) {
+    switch (u.phase) {
+      case 'checking': stateText = '检查中…'; note = '正在连接更新服务器'; btnDisabled = true; break;
+      case 'downloading': stateText = '下载中…'; cls = 'warn'; note = `发现 ${u.latest}，正在下载更新包（${fmtSize(u.size || 0)}）`; btnDisabled = true; break;
+      case 'ready':
+        stateText = `发现新版 ${u.latest}`; cls = 'warn';
+        if (u.auto && u.pending) note = '有远程会话进行中，空闲后自动安装并重启';
+        else if (!u.auto) { note = u.notes || '开启「自动更新」可自动安装'; btnText = '立即更新'; }
+        else note = '即将自动安装并重启';
+        break;
+      case 'installing': stateText = '安装中…'; cls = 'warn'; note = '正在校验并替换程序文件（保留配置与数据）'; btnDisabled = true; break;
+      case 'restarting': stateText = '正在重启…'; cls = 'warn'; note = '即将以新版本重新启动'; btnDisabled = true; break;
+      case 'latest': stateText = '已是最新版本'; cls = 'ok'; note = u.notes || ''; break;
+      case 'error': stateText = '检查失败'; cls = 'err'; note = u.error || ''; break;
+      default: stateText = u.available ? `发现新版 ${u.latest}` : '等待检查'; break;
+    }
+    if (u.updatedAt) {
+      const t = new Date(u.updatedAt);
+      const ts = `${t.getMonth() + 1}-${t.getDate()} ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+      note = `${u.from ? `已从 ${u.from} 自动升级到 ${u.current}（${ts}）` : `最近更新：${ts}`}${note ? '；' + note : ''}`;
+    }
+  }
+  els.updState.textContent = stateText;
+  els.updState.className = 'upd-state' + (cls ? ' ' + cls : '');
+  els.updNote.textContent = note;
+  els.updCheckBtn.textContent = btnText;
+  els.updCheckBtn.disabled = btnDisabled;
+}
+
+// ---------- 设备列表 ----------
+function pathTags(p) {
+  const out = [];
+  const paths = p.paths || {};
+  if (paths.lan) out.push('<span class="path-tag lan">局域网</span>');
+  if (paths.manual) out.push('<span class="path-tag">直连</span>');
+  if (paths.relay) out.push('<span class="path-tag relay">中继可达</span>');
+  if (p.relay) out.push('<span class="path-tag relay-cap">可中继</span>');
+  if (p.compatible === false) out.push('<span class="path-tag old">旧版需升级</span>');
+  if (!out.length) out.push('<span class="path-tag">离线</span>');
+  return out.join('');
+}
+function renderPeers() {
+  const list = peers.filter(p => p.id !== self?.deviceId);
+  els.empty.classList.toggle('hidden', list.length > 0);
+  els.peerHint.textContent = list.length ? `共 ${list.length} 台` : '';
+  const sig = JSON.stringify([self?.state, self?.controlling?.targetName || '', self?.deviceId,
+    list.map(p => [p.id, p.online, p.state, p.name, p.os, p.screen?.width, p.screen?.height, p.latency, JSON.stringify(p.paths), p.relay, p.version, p.paired])]);
+  if (sig === lastGridSig) return;
+  lastGridSig = sig;
+  els.grid.innerHTML = '';
+  for (const p of list) {
+    const usable = p.online && p.compatible !== false;
+    const card = document.createElement('div');
+    card.className = 'card' + (usable ? '' : ' disabled');
+    const preview = document.createElement('div');
+    preview.className = 'preview';
+    const mon = document.createElement('div'); mon.className = 'mon';
+    const osTag = document.createElement('div'); osTag.className = 'os-tag';
+    osTag.textContent = `${(p.os || '?').toUpperCase()}${p.arch ? ' · ' + p.arch : ''}`;
+    preview.append(mon, osTag);
+    const pstate = document.createElement('span');
+    pstate.className = 'pstate ' + (p.online ? p.state : 'offline');
+    pstate.textContent = p.online ? (STATE_TEXT[p.state] || p.state) : '离线';
+    preview.append(pstate);
+    if (p.online && p.latency) {
+      const lat = document.createElement('span'); lat.className = 'lat';
+      lat.textContent = `${p.latency} ms`;
+      preview.append(lat);
+    }
+    const body = document.createElement('div');
+    body.className = 'card-body';
+    const info = document.createElement('div');
+    const name = document.createElement('div'); name.className = 'name'; name.textContent = p.name;
+    const sub = document.createElement('div'); sub.className = 'sub';
+    sub.textContent = `${p.os || '?'} · ${p.screen?.width || '?'}×${p.screen?.height || '?'}${p.monitors > 1 ? ' · ' + p.monitors + ' 屏' : ''}`;
+    info.append(name, sub);
+    body.append(info);
+    const pathRow = document.createElement('div'); pathRow.className = 'path-row';
+    pathRow.innerHTML = pathTags(p)
+      + (p.compatible === false ? '' : p.paired ? '<span class="path-tag lan">已配对 · 磁盘可互读</span>' : '<span class="path-tag">未配对</span>');
+    const actions = document.createElement('div');
+    actions.className = 'card-actions';
+    const btnFiles = document.createElement('button');
+    btnFiles.textContent = '看文件';
+    btnFiles.disabled = !usable;
+    btnFiles.title = '只读浏览对方磁盘（首次需输入对方连接码，之后双方磁盘可互读）';
+    btnFiles.onclick = ev => { ev.stopPropagation(); openFilesForPeer(p); };
+    const btnCtl = document.createElement('button');
+    btnCtl.className = 'primary';
+    btnCtl.textContent = !p.online ? '远程控制' : p.compatible === false ? '需升级' : p.state !== 'idle' ? '排队控制' : '远程控制';
+    btnCtl.disabled = !usable;
+    btnCtl.onclick = ev => { ev.stopPropagation(); requestControl(p); };
+    actions.append(btnFiles, btnCtl);
+    preview.onclick = () => requestControl(p);
+    name.onclick = () => requestControl(p);
+    card.append(preview, body, pathRow, actions);
+    els.grid.append(card);
+  }
+}
+
+function requestControl(peer) {
+  if (!peer.online) return toast('目标设备当前不可达', true);
+  if (peer.compatible === false) return toast('对方还在跑旧版（peer-v1），请先用新包升级后再连接', true);
+  if (!self) return toast('本机状态未就绪，请稍候', true);
+  if (self.state === 'controlled') return toast('本机正被远程控制中，不能反向控制他人', true);
+  if (controller.state !== 'idle') return toast('本机正在控制其他设备，请先退出当前会话', true);
+  pendingPeer = peer;
+  if (trusted.includes(peer.id)) startConnect(peer, {});
+  else openCodeModal(peer);
+}
+function openCodeModal(peer, purpose = 'control') {
+  codePurpose = purpose;
+  pendingPeer = peer;
+  els.codeTarget.textContent = peer.name;
+  els.codeModalTitle.textContent = purpose === 'files' ? '看对方文件' : '远程控制';
+  els.codeModalDesc.textContent = purpose === 'files'
+    ? '首次需要输入对方电脑上显示的 6 位连接码。输入一次后，双方磁盘自动只读互读，不用再设共享。'
+    : '首次连接需要目标电脑控制台上显示的 6 位连接码；配对成功后本机长期免码，同时双方磁盘可只读互读。';
+  els.codeOk.textContent = purpose === 'files' ? '读取' : '连接';
+  els.codeInput.value = '';
+  els.codeModal.classList.remove('hidden');
+  setTimeout(() => els.codeInput.focus(), 30);
+}
+function closeCodeModal() { els.codeModal.classList.add('hidden'); }
+els.codeCancel.onclick = () => { closeCodeModal(); pendingPeer = null; };
+els.codeModal.addEventListener('mousedown', ev => { if (ev.target === els.codeModal) { closeCodeModal(); pendingPeer = null; } });
+els.codeOk.onclick = () => {
+  const code = els.codeInput.value.trim();
+  if (!/^\d{6}$/.test(code)) return toast('请输入 6 位数字连接码', true);
+  const peer = pendingPeer;
+  if (!peer) return closeCodeModal();
+  const purpose = codePurpose;
+  closeCodeModal();
+  if (purpose === 'files') pairAndOpenFiles(peer, code);
+  else startConnect(peer, { code });
+};
+els.codeInput.addEventListener('keydown', ev => { if (ev.key === 'Enter') els.codeOk.click(); });
+
+function startConnect(peer, opts = {}) {
+  showSessionLocal(peer, 'connecting');
+  sendCmd('connect', { peerId: peer.id, code: opts.code || '', viewOnly: !!opts.viewOnly });
+}
+
+// ---------- 会话界面 ----------
+function showSessionLocal(peer, status) {
+  session = { peer, status, claimed: false, viewOnly: false, lockMax: false, display: 0, clipSync: true, clipAuto: true, monitors: [], stats: null };
+  frameSize.delete(peer.id);
+  clearScreen();
+  els.session.classList.remove('hidden');
+  els.overview.classList.add('hidden');
+  els.filesView.classList.add('hidden');
+  els.tabFiles.classList.remove('active');
+  els.tabDevices.classList.add('active');
+  renderSession(session);
+}
+function renderSession(m) {
+  const isNewPeer = !session || !session.peer || session.peer.id !== m.peer?.id;
+  const wasActive = session && ['connected'].includes(session.status);
+  session = { ...(isNewPeer ? {} : session), ...m };
+  if (m.peer) session.peer = m.peer;
+  if (isNewPeer) { frameSize.delete(m.peer.id); clearScreen(); }
+  if (isFilesOpen()) { els.session.classList.add('hidden'); }
+  else {
+    els.session.classList.remove('hidden');
+    els.overview.classList.add('hidden');
+  }
+  const p = session.peer || {};
+  els.sessionTitle.textContent = p.name || '设备';
+  els.sessionMeta.textContent = `${p.os || ''} · ${p.screen?.width || '?'}×${p.screen?.height || '?'}`;
+  // 路径徽标
+  if (session.path) {
+    els.badgePath.classList.remove('hidden');
+    els.badgePath.textContent = session.path === 'relay' ? '中继线路（E2E 加密）' : session.path === 'lan' ? '局域网直连' : '直连';
+    els.badgePath.className = 'badge ' + (session.path === 'relay' ? '' : 'ok');
+  } else els.badgePath.classList.add('hidden');
+  els.badgeViewOnly.classList.toggle('hidden', !session.viewOnly);
+  // 状态浮层
+  const st = session.status;
+  els.queueBox.classList.toggle('hidden', st !== 'queued');
+  if (st === 'queued') els.queueText.textContent = `目标正忙，正在排队（第 ${session.queuePos || 1} 位）${session.current ? ' · 当前控制者：' + session.current : ''}`;
+  els.reconnBox.classList.toggle('hidden', st !== 'reconnecting');
+  if (st === 'reconnecting') els.reconnBox.textContent = `连接中断，正在自动重连（免连接码）…${session.attempt ? ' 第 ' + session.attempt + ' 次' : ''}`;
+  if (st === 'connecting') { els.hint.textContent = '正在连接目标设备…'; els.hint.classList.remove('hidden'); }
+  else if (st === 'connected' && !wasActive) { els.hint.classList.add('hidden'); }
+  // 按钮状态
+  els.qualityBtn.textContent = session.lockMax ? '画质：锁定最高' : '画质：自动';
+  els.viewOnlyBtn.textContent = session.viewOnly ? '仅查看：开' : '仅查看：关';
+  els.clipSyncChk.checked = !!(session.clipSync || session.clipAuto);
+  // 显示器下拉（仅变化时重建）
+  const mons = session.monitors || [];
+  const sig = mons.map(x => `${x.index}:${x.width}x${x.height}:${x.primary ? 1 : 0}`).join('|') + '@' + (session.display || 0);
+  if (els.displaySel.dataset.sig !== sig) {
+    els.displaySel.dataset.sig = sig;
+    els.displaySel.innerHTML = '';
+    if (!mons.length) {
+      const o = document.createElement('option'); o.value = '0'; o.textContent = '主显示器'; els.displaySel.append(o);
+    } else {
+      for (const mo of mons) {
+        const o = document.createElement('option');
+        o.value = String(mo.index);
+        o.textContent = `显示器 ${mo.index + 1} · ${mo.width}×${mo.height}${mo.primary ? '（主）' : ''}`;
+        els.displaySel.append(o);
+      }
+      els.displaySel.value = String(session.display || 0);
+    }
+  }
+  updateStatsText(session.stats);
+  if (st === 'connected' && !wasActive) {
+    if (!isFilesOpen()) focusIme();
+    requestAnimationFrame(fitStage);
+    if (!session._clipHint) {
+      session._clipHint = true;
+      if (session.clipSync || session.clipAuto) toast('剪贴板已互通：在本机复制文字 / 图片 / 文件后，直接到被控机按 Ctrl+V / ⌘V 粘贴即可（被控机复制的也会自动回到本机）');
+    }
+  }
+  if (st === 'connected' && !wasActive && session.recovered) toast('已重新连接并恢复画面');
+}
+function updateStatsText(st, rtt) {
+  if (!st) return;
+  const r = rtt !== undefined ? rtt : controller.rtt;
+  els.stats.textContent = `${st.name || ''}${st.lockMax ? '(锁)' : st.auto === false ? '' : '自动'} · ${st.fpsReal ?? st.fps ?? '?'} fps · ${st.kbps || 0} kbps${r ? ' · RTT ' + r + 'ms' : ''}`;
+  if (diagOn) {
+    els.diagPanel.textContent = [
+      `档位   ${st.level} ${st.name}  ${st.lockMax ? '锁定最高' : st.auto ? '自动升降' : '手动'}`,
+      `帧率   ${st.fpsReal ?? '?'} fps (上限 ${st.fps})`,
+      `码率   ${st.kbps} kbps`,
+      `采集   ${st.captureMs} ms / 编码 ${st.encodeMs} ms`,
+      `网络   RTT ${r || '?'} ms · 发送积压 ${Math.round((st.buffered || 0) / 1024)} KB`,
+      `丢帧   ${st.dropped} 帧 · 路径 ${session?.path || '-'}`
+    ].join('\n');
+  }
+}
+function closeSessionUI(showOverview = true) {
+  session = null;
+  pendingPeer = null;
+  releasePressedKeys();
+  composing = false;
+  els.ime.value = '';
+  try { els.ime.blur(); } catch {}
+  els.session.classList.add('hidden');
+  if (showOverview && !isFilesOpen()) els.overview.classList.remove('hidden');
+  setMaximized(false);
+  clearScreen();
+  els.filesPanel.classList.add('hidden');
+  els.uploadBar.classList.add('hidden');
+  els.hint.classList.remove('hidden');
+  els.queueBox.classList.add('hidden');
+  els.reconnBox.classList.add('hidden');
+  els.dropHint.classList.add('hidden');
+  upload.activeId = null; upload.activeName = '';
+  download.current = null;
+}
+function exitSession() {
+  if (!session && !pendingPeer) return;
+  releasePressedKeys();
+  sendCmd('release', {});
+  // 后端会返回 ended(released-by-user)，这里先立即收界面
+  setTimeout(() => { if (session) closeSessionUI(true); }, 400);
+}
+function isControllable() {
+  return !!(session && session.status === 'connected' && session.claimed !== false && !session.viewOnly);
+}
+
+// ---------- 画面渲染 ----------
+function renderFrame(msg) {
+  if (!session || !session.peer) return;
+  const id = session.peer.id;
+  const prev = frameSize.get(id);
+  frameSize.set(id, { width: msg.width, height: msg.height });
+  if (!prev || prev.width !== msg.width || prev.height !== msg.height) requestAnimationFrame(fitStage);
+  if (msg.stats) { session.stats = msg.stats; updateStatsText(msg.stats); }
+  els.hint.classList.add('hidden');
+  queueSessionFrame(msg);
+}
+let sessionFrame = null;
+let sessionDrawing = false;
+function queueSessionFrame(msg) {
+  sessionFrame = msg;
+  if (!sessionDrawing) pumpSessionFrame();
+}
+async function pumpSessionFrame() {
+  sessionDrawing = true;
+  while (sessionFrame) {
+    const m = sessionFrame;
+    sessionFrame = null;
+    try {
+      const img = new Image();
+      img.src = 'data:image/jpeg;base64,' + m.data;
+      await img.decode();
+      if (!session) continue;
+      const cv = els.screen;
+      if (cv.width !== m.width || cv.height !== m.height) { cv.width = m.width; cv.height = m.height; }
+      const ctx = cv.getContext('2d');
+      ctx.drawImage(img, 0, 0, cv.width, cv.height);
+      fpsFrames.push(Date.now());
+      const cut = Date.now() - 1000;
+      while (fpsFrames.length && fpsFrames[0] < cut) fpsFrames.shift();
+    } catch {}
+  }
+  sessionDrawing = false;
+}
+function clearScreen() {
+  sessionFrame = null;
+  const cv = els.screen;
+  cv.style.width = ''; cv.style.height = '';
+  if (cv.width && cv.height) { try { cv.getContext('2d').clearRect(0, 0, cv.width, cv.height); } catch {} }
+}
+function fitStage() {
+  if (!session || !session.peer) return;
+  const cv = els.screen;
+  const size = frameSize.get(session.peer.id) || { width: 16, height: 9 };
+  if (!size.width || !size.height) return;
+  const stage = els.stage;
+  const cs = getComputedStyle(stage);
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  const availW = Math.max(0, stage.clientWidth - padX);
+  const availH = Math.max(0, stage.clientHeight - padY);
+  if (!availW || !availH) return;
+  const ratio = size.width / size.height;
+  const zoomed = els.session.classList.contains('maximized');
+  const fraction = zoomed ? 1 : 0.8;
+  const w = Math.min(availW * fraction, availH * fraction * ratio);
+  cv.style.width = Math.round(w) + 'px';
+  cv.style.height = Math.round(w / ratio) + 'px';
+}
+
+// ---------- 输入转发 ----------
+function focusIme() { if (session) { try { els.ime.focus({ preventScroll: true }); } catch { els.ime.focus(); } } }
+function sendInput(event) {
+  if (!isControllable() || !session || !session.peer) return;
+  const size = frameSize.get(session.peer.id);
+  sendCmd('input', { event: { ...event, viewWidth: size?.width || 0, viewHeight: size?.height || 0 } });
+}
+function toViewCoords(clientX, clientY) {
+  const rect = els.screen.getBoundingClientRect();
+  const size = session?.peer ? frameSize.get(session.peer.id) : null;
+  if (!size || !size.width || !size.height || !rect.width || !rect.height) return null;
+  if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+  return { x: Math.round((clientX - rect.left) / rect.width * size.width), y: Math.round((clientY - rect.top) / rect.height * size.height) };
+}
+function moveIme(ev) {
+  const rect = els.stage.getBoundingClientRect();
+  els.ime.style.left = Math.round(ev.clientX - rect.left) + 'px';
+  els.ime.style.top = Math.round(ev.clientY - rect.top) + 'px';
+}
+els.stage.addEventListener('mousemove', ev => {
+  moveIme(ev);
+  const now = Date.now();
+  if (now - lastMove < 30) return;
+  lastMove = now;
+  const p = toViewCoords(ev.clientX, ev.clientY);
+  if (p) sendInput({ action: 'move', ...p });
+});
+els.stage.addEventListener('mousedown', ev => {
+  ev.preventDefault();
+  focusIme();
+  const p = toViewCoords(ev.clientX, ev.clientY);
+  if (p) { sendInput({ action: 'move', ...p }); sendInput({ action: 'down', button: ['left', 'middle', 'right'][ev.button] || 'left' }); }
+});
+els.stage.addEventListener('mouseup', ev => {
+  ev.preventDefault();
+  sendInput({ action: 'up', button: ['left', 'middle', 'right'][ev.button] || 'left' });
+});
+els.stage.addEventListener('contextmenu', ev => ev.preventDefault());
+els.stage.addEventListener('dragstart', ev => ev.preventDefault());
+els.stage.addEventListener('wheel', ev => {
+  ev.preventDefault();
+  sendInput({ action: 'wheel', deltaY: ev.deltaY, deltaX: ev.deltaX });
+}, { passive: false });
+
+// 拖拽上传文件到画面
+let dragDepth = 0;
+els.stage.addEventListener('dragenter', ev => { ev.preventDefault(); if (isControllable()) { dragDepth++; els.dropHint.classList.remove('hidden'); } });
+els.stage.addEventListener('dragover', ev => ev.preventDefault());
+els.stage.addEventListener('dragleave', ev => { ev.preventDefault(); dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) els.dropHint.classList.add('hidden'); });
+els.stage.addEventListener('drop', ev => {
+  ev.preventDefault();
+  dragDepth = 0; els.dropHint.classList.add('hidden');
+  if (!isControllable()) return toast('尚未取得控制权', true);
+  const file = ev.dataTransfer?.files?.[0];
+  if (file) startUpload(file);
+});
+
+// 移动端：单指移动/点按，双指滚动，点按唤起输入法
+let touchState = { mode: null, startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0, twoY: 0 };
+els.stage.addEventListener('touchstart', ev => {
+  if (!isControllable()) return;
+  ev.preventDefault();
+  if (ev.touches.length === 1) {
+    const t = ev.touches[0];
+    touchState = { mode: 'single', startX: t.clientX, startY: t.clientY, startT: Date.now(), moved: false, lastMove: 0, twoY: 0 };
+    const p = toViewCoords(t.clientX, t.clientY);
+    if (p) sendInput({ action: 'move', ...p });
+    focusIme();
+  } else if (ev.touches.length === 2) {
+    touchState = { mode: 'scroll', startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0, twoY: (ev.touches[0].clientY + ev.touches[1].clientY) / 2 };
+  }
+}, { passive: false });
+els.stage.addEventListener('touchmove', ev => {
+  if (!isControllable()) return;
+  ev.preventDefault();
+  if (ev.touches.length === 1 && touchState.mode === 'single') {
+    const t = ev.touches[0];
+    if (Math.hypot(t.clientX - touchState.startX, t.clientY - touchState.startY) > 8) touchState.moved = true;
+    const now = Date.now();
+    if (now - touchState.lastMove >= 30) {
+      touchState.lastMove = now;
+      const p = toViewCoords(t.clientX, t.clientY);
+      if (p) sendInput({ action: 'move', ...p });
+    }
+  } else if (ev.touches.length === 2) {
+    touchState.mode = 'scroll';
+    const y = (ev.touches[0].clientY + ev.touches[1].clientY) / 2;
+    const dy = y - touchState.twoY;
+    touchState.twoY = y;
+    if (Math.abs(dy) > 1) sendInput({ action: 'wheel', deltaY: dy * 3, deltaX: 0 });
+  }
+}, { passive: false });
+els.stage.addEventListener('touchend', ev => {
+  if (!isControllable()) return;
+  ev.preventDefault();
+  if (touchState.mode === 'single' && !touchState.moved && Date.now() - touchState.startT < 350) {
+    const p = toViewCoords(touchState.startX, touchState.startY);
+    if (p) {
+      sendInput({ action: 'move', ...p });
+      sendInput({ action: 'down', button: 'left' });
+      setTimeout(() => sendInput({ action: 'up', button: 'left' }), 40);
+    }
+    focusIme();
+  }
+  if (ev.touches.length === 0) touchState.mode = null;
+}, { passive: false });
+
+els.ime.addEventListener('compositionstart', () => { composing = true; });
+els.ime.addEventListener('compositionend', () => { composing = false; flushImeText(); });
+els.ime.addEventListener('input', () => { if (!composing) flushImeText(); });
+function flushImeText() {
+  const text = els.ime.value;
+  if (!text) return;
+  els.ime.value = '';
+  sendInput({ action: 'type', text });
+}
+const SYS_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock']);
+els.ime.addEventListener('keydown', ev => {
+  if (!session) return;
+  if (ev.isComposing || ev.keyCode === 229) return;
+  const printable = ev.key.length === 1;
+  const mod = ev.ctrlKey || ev.metaKey || ev.altKey;
+  if (printable && !mod) return;
+  if (!SYS_KEYS.has(ev.key)) ev.preventDefault();
+  if (ev.repeat) return;
+  pressedKeys.add(ev.code);
+  sendInput({ action: 'keyDown', code: ev.code, key: ev.key, text: '' });
+});
+els.ime.addEventListener('keyup', ev => {
+  if (!session) return;
+  if (ev.isComposing) return;
+  if (!SYS_KEYS.has(ev.key)) ev.preventDefault();
+  pressedKeys.delete(ev.code);
+  sendInput({ action: 'keyUp', code: ev.code, key: ev.key });
+});
+function releasePressedKeys() {
+  if (!pressedKeys.size) return;
+  for (const code of pressedKeys) sendInput({ action: 'keyUp', code });
+  pressedKeys.clear();
+}
+els.ime.addEventListener('blur', releasePressedKeys);
+window.addEventListener('blur', releasePressedKeys);
+
+// ---------- 全屏 ----------
+let cssMax = false;
+function applyMaxState(on) {
+  els.session.classList.toggle('maximized', on);
+  els.maxBtn.textContent = on ? '还原' : '全屏';
+  els.fsExit.classList.toggle('hidden', !on);
+  requestAnimationFrame(fitStage);
+  if (on) focusIme();
+}
+function setMaximized(on) {
+  if (!on) {
+    cssMax = false;
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    applyMaxState(false);
+  } else applyMaxState(true);
+}
+async function toggleMaximized() {
+  if (!session) return;
+  if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch {} return; }
+  if (cssMax) { cssMax = false; applyMaxState(false); return; }
+  try {
+    if (els.session.requestFullscreen) { await els.session.requestFullscreen({ navigationUI: 'hide' }); return; }
+  } catch {}
+  cssMax = true; applyMaxState(true);
+}
+document.addEventListener('fullscreenchange', () => {
+  if (document.fullscreenElement === els.session) { cssMax = true; applyMaxState(true); }
+  else { cssMax = false; applyMaxState(false); }
+});
+els.fsExit.onclick = ev => { ev.stopPropagation(); setMaximized(false); };
+window.addEventListener('resize', () => requestAnimationFrame(fitStage));
+window.addEventListener('keydown', ev => {
+  if (ev.key === 'F11' && session) { ev.preventDefault(); toggleMaximized(); }
+  else if (ev.key === 'Escape' && cssMax && !document.fullscreenElement) setMaximized(false);
+});
+
+// ---------- 会话按钮 ----------
+els.backBtn.onclick = exitSession;
+els.releaseBtn.onclick = exitSession;
+els.maxBtn.onclick = toggleMaximized;
+els.queueCancel.onclick = exitSession;
+els.qualityBtn.onclick = () => {
+  if (!session) return;
+  sendCmd('subscribe', { lockMax: !session.lockMax });
+};
+els.viewOnlyBtn.onclick = () => {
+  if (!session) return;
+  sendCmd('set_view_only', { on: !session.viewOnly });
+};
+els.diagBtn.onclick = () => {
+  diagOn = !diagOn;
+  els.diagPanel.classList.toggle('hidden', !diagOn);
+  els.diagBtn.textContent = diagOn ? '诊断✓' : '诊断';
+  if (diagOn && session?.stats) updateStatsText(session.stats);
+};
+els.displaySel.onchange = () => {
+  if (!session) return;
+  const idx = Number(els.displaySel.value) || 0;
+  if (session.peer) { frameSize.delete(session.peer.id); clearScreen(); }
+  sendCmd('subscribe', { display: idx });
+};
+els.clipSyncChk.onchange = () => {
+  if (!session) return;
+  const on = els.clipSyncChk.checked;
+  sendCmd('subscribe', { clipSync: on, clipAuto: on, clipPersist: true });
+  toast(on ? '剪贴板互通已开启：在本机复制文字 / 图片 / 文件，到被控机直接按 Ctrl+V / ⌘V 粘贴（被控机复制的也会回到本机）' : '剪贴板互通已关闭（本次及以后会话不再自动同步；可随时点「发送剪贴板」手动发一次）');
+};
+els.clipBtn.onclick = () => {
+  if (!isControllable()) return toast('尚未取得控制权', true);
+  sendCmd('clip_push', {});
+};
+async function applyRemoteClipboard(m) {
+  const kind = m.kind || 'text';
+  try {
+    const r = await postJson('/api/clipboard', { kind, text: m.text, mime: m.mime, data: m.data, files: m.files });
+    if (r && r.ok) {
+      if (kind === 'image') toast('已同步被控端图片到本机剪贴板，可直接粘贴');
+      else if (kind === 'files') toast(`已同步被控端文件（${(m.files || []).length} 个）到本机剪贴板，可直接粘贴`);
+      return;
+    }
+    if (kind !== 'text') { toast('同步被控端剪贴板失败：' + (r?.error || '未知错误'), true); return; }
+  } catch {}
+  if (kind === 'text') {
+    try { await navigator.clipboard.writeText(m.text || ''); return; } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = m.text || ''; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove();
+    } catch {}
+  }
+}
+
+// ---------- 文件上传 / 下载 ----------
+const upload = { activeId: null, activeName: '', waiters: [] };
+const download = { current: null };
+function showUploadBar(pct, text) {
+  els.uploadBar.classList.remove('hidden');
+  els.uploadFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+  els.uploadText.textContent = text;
+}
+function b64encode(u8) {
+  let s = '';
+  const CH = 0x8000;
+  for (let i = 0; i < u8.length; i += CH) s += String.fromCharCode.apply(null, u8.subarray(i, i + CH));
+  return btoa(s);
+}
+function b64decode(b64) {
+  const bin = atob(b64);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+async function startUpload(file) {
+  if (!isControllable()) return toast('尚未取得控制权', true);
+  if (!file) return;
+  if (file.size > 50 * 1024 * 1024) return toast('文件超过 50MB 上限', true);
+  if (download.current) return toast('请等待当前下载完成', true);
+  upload.activeId = null; upload.activeName = file.name;
+  const id = await new Promise(resolve => {
+    upload.waiters.push(resolve);
+    sendCmd('file_upload_begin', { name: file.name, size: file.size });
+    setTimeout(() => resolve(null), 4000);
+  });
+  if (!id) { toast('被控端未确认接收文件', true); return; }
+  showUploadBar(0, `上传 ${file.name} 0%`);
+  const CHUNK = 96 * 1024;
+  let sent = 0;
+  while (sent < file.size) {
+    if (!isControllable() || upload.activeId !== id) { els.uploadBar.classList.add('hidden'); return; }
+    while (sock && sock.bufferedAmount > 1.5 * 1024 * 1024) await sleep(25);
+    const slice = await file.slice(sent, sent + CHUNK).arrayBuffer();
+    sendCmd('file_chunk', { id, data: b64encode(new Uint8Array(slice)) });
+    sent += slice.byteLength;
+    const pct = Math.round((sent / file.size) * 100);
+    showUploadBar(pct, `上传 ${file.name} ${pct}%`);
+    await sleep(5);
+  }
+  sendCmd('file_upload_end', { id });
+}
+els.uploadBtn.onclick = () => { if (!isControllable()) return toast('尚未取得控制权', true); els.fileInput.click(); };
+els.fileInput.onchange = () => { const f = els.fileInput.files?.[0]; els.fileInput.value = ''; if (f) startUpload(f); };
+els.filesBtn.onclick = () => {
+  if (!isControllable()) return toast('尚未取得控制权', true);
+  if (els.filesPanel.classList.contains('hidden')) {
+    els.filesPanel.classList.remove('hidden');
+    els.filesPanel.textContent = '正在读取被控端文件列表…';
+    sendCmd('file_list');
+  } else els.filesPanel.classList.add('hidden');
+};
+function renderFiles(list) {
+  els.filesPanel.classList.remove('hidden');
+  if (!list.length) { els.filesPanel.textContent = '远程会话文件传输（被控端 share/ 与 received/）暂无文件；想看对方磁盘里的文件，请点顶栏「文件」页签。'; return; }
+  els.filesPanel.innerHTML = '';
+  for (const f of list) {
+    const item = document.createElement('span');
+    item.className = 'fitem';
+    const label = document.createElement('span');
+    label.textContent = `${f.dir === 'received' ? 'received/' : 'share/'}${f.name} `;
+    const size = document.createElement('small'); size.textContent = fmtSize(f.size);
+    const btn = document.createElement('button');
+    btn.className = 'mini primary'; btn.textContent = '下载';
+    btn.onclick = () => {
+      if (download.current) return toast('已有下载进行中', true);
+      sendCmd('file_get', { name: f.name, dir: f.dir });
+    };
+    item.append(label, size, btn);
+    els.filesPanel.append(item);
+  }
+}
+function onFileData(m) {
+  const cur = download.current;
+  if (!cur || cur.id !== m.id) return;
+  if (m.seq === 1 && m.name) cur.name = m.name;
+  if (m.size) cur.size = m.size;
+  const u8 = b64decode(m.data || '');
+  cur.chunks.push(u8);
+  cur.bytes += u8.length;
+  const pct = cur.size ? Math.round((cur.bytes / cur.size) * 100) : 0;
+  if (cur.bytes % (512 * 1024) < 100 * 1024 || m.last) showUploadBar(pct, `下载 ${cur.name} ${pct}%`);
+  if (m.last) {
+    const blob = new Blob(cur.chunks);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = cur.name || 'download';
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    toast(`下载完成：${cur.name}（${fmtSize(cur.bytes)}）`);
+    showUploadBar(100, `下载完成：${cur.name}`);
+    setTimeout(() => els.uploadBar.classList.add('hidden'), 2000);
+    download.current = null;
+  }
+}
+
+// ---------- 文件互读（输入一次连接码，双方磁盘自动只读互读） ----------
+const fstate = { myDisks: [], myShares: [], fileShare: true, paused: false, deviceId: '', shares: new Map(), sel: null, next: '', entries: [], listSeq: 0 };
+
+function isFilesOpen() { return !els.filesView.classList.contains('hidden'); }
+function showFilesView(on) {
+  els.filesView.classList.toggle('hidden', !on);
+  els.tabFiles.classList.toggle('active', on);
+  els.tabDevices.classList.toggle('active', !on);
+  if (on) {
+    els.overview.classList.add('hidden');
+    if (session) { els.session.classList.add('hidden'); try { els.ime.blur(); releasePressedKeys(); } catch {} }
+  } else if (session) {
+    els.overview.classList.add('hidden');
+    els.session.classList.remove('hidden');
+    if (session.status === 'connected') focusIme();
+  } else {
+    els.overview.classList.remove('hidden');
+  }
+}
+
+async function refreshFilesView() {
+  try {
+    const sh = await fetch('/api/shares').then(x => x.json());
+    fstate.fileShare = sh.fileShare !== false;
+    fstate.paused = !!sh.paused;
+    fstate.myDisks = Array.isArray(sh.disks) ? sh.disks : [];
+    fstate.myShares = Array.isArray(sh.shares) ? sh.shares : [];
+  } catch (err) { toast('读取本机磁盘状态失败：' + (err.message || err), true); }
+  els.fileShareChk.checked = fstate.fileShare;
+  renderFileDevices();
+  renderMyDisks();
+  if (fstate.deviceId) await selectDevice(fstate.deviceId);
+  else {
+    els.shareCrumb.textContent = '从左侧选择设备';
+    els.shareStat.textContent = '';
+    els.shareList.innerHTML = '';
+  }
+}
+
+function renderFileDevices() {
+  const box = els.fileDevices;
+  if (!box) return;
+  box.innerHTML = '';
+  const list = (peers || []).filter(p => p.id !== self?.deviceId && p.compatible !== false);
+  if (!list.length) {
+    const e = document.createElement('div'); e.className = 'tree-empty';
+    e.textContent = '还没有可读取的设备。其他电脑运行本程序后会自动出现在这里（同网段），跨网请在「设置」里手动添加。';
+    box.append(e);
+    return;
+  }
+  list.sort((a, b) => (b.online ? 1 : 0) - (a.online ? 1 : 0) || (a.name || '').localeCompare(b.name || ''));
+  for (const p of list) {
+    const it = document.createElement('div');
+    it.className = 'fdev' + (p.id === fstate.deviceId ? ' active' : '') + (p.online ? '' : ' offline');
+    const nm = document.createElement('div'); nm.className = 'fdev-name';
+    const dot = document.createElement('span'); dot.className = 'dot' + (p.online ? ' on' : '');
+    const b = document.createElement('b'); b.textContent = p.name;
+    nm.append(dot, b);
+    const sub = document.createElement('small');
+    sub.textContent = !p.online ? '离线' : p.paired ? '已配对 · 可互读' : '未配对 · 点击后输入对方连接码';
+    it.append(nm, sub);
+    it.onclick = () => {
+      if (!p.online) return toast('设备当前离线', true);
+      if (!p.paired && !trusted.includes(p.id)) { openCodeModal(p, 'files'); return; }
+      selectDevice(p.id);
+    };
+    box.append(it);
+  }
+}
+
+function renderMyDisks() {
+  const box = els.myDiskList;
+  box.innerHTML = '';
+  const off = !fstate.fileShare;
+  const custom = fstate.myShares.filter(s => s.kind !== 'disk');
+  if (!fstate.myDisks.length && !custom.length) {
+    box.innerHTML = '<div class="tree-empty">未检测到可共享的固定磁盘</div>';
+    return;
+  }
+  if (off) {
+    const hint = document.createElement('div'); hint.className = 'tree-empty';
+    hint.textContent = '已关闭「允许对方读我的磁盘」，全部磁盘暂不开放。';
+    box.append(hint);
+  }
+  for (const d of fstate.myDisks) {
+    const lab = document.createElement('label'); lab.className = 'switch disk-item';
+    const cb = document.createElement('input'); cb.type = 'checkbox';
+    cb.checked = !!d.shared && d.enabled !== false;
+    cb.disabled = off;
+    const sp = document.createElement('span');
+    const nm = document.createElement('b'); nm.textContent = d.name;
+    const sm = document.createElement('small'); sm.textContent = `${fmtSize(d.size || 0)} · 只读`;
+    sp.append(nm, sm);
+    cb.onchange = async () => {
+      cb.disabled = true;
+      const r = cb.checked
+        ? await postJson('/api/shares', { action: 'add-disk', root: d.root })
+        : await postJson('/api/shares', { action: 'remove', id: d.id });
+      if (!r.ok) toast(r.error || '操作失败', true);
+      else toast(cb.checked ? `已开放 ${d.name}（只读）` : `已对对方隐藏 ${d.name}`);
+      await afterLocalSharesChanged();
+    };
+    lab.append(cb, sp);
+    box.append(lab);
+  }
+  for (const s of custom) {
+    const it = document.createElement('div'); it.className = 'my-share';
+    const info = document.createElement('div'); info.className = 'ms-info';
+    const nm = document.createElement('b'); nm.textContent = s.name;
+    const sm = document.createElement('small'); sm.textContent = `${s.path} · 只读`;
+    info.append(nm, sm);
+    const rm = document.createElement('button'); rm.className = 'mini'; rm.textContent = '移除';
+    rm.onclick = async () => {
+      const r = await postJson('/api/shares', { action: 'remove', id: s.id });
+      if (!r.ok) return toast(r.error || '操作失败', true);
+      await afterLocalSharesChanged();
+    };
+    it.append(info, rm);
+    box.append(it);
+  }
+}
+
+async function afterLocalSharesChanged() {
+  try {
+    const sh = await fetch('/api/shares').then(x => x.json());
+    fstate.fileShare = sh.fileShare !== false;
+    fstate.paused = !!sh.paused;
+    fstate.myDisks = Array.isArray(sh.disks) ? sh.disks : [];
+    fstate.myShares = Array.isArray(sh.shares) ? sh.shares : [];
+  } catch {}
+  renderMyDisks();
+}
+
+async function fetchPeerShares(peerId, code, force) {
+  const q = new URLSearchParams({ peer: peerId });
+  if (code) q.set('code', code);
+  if (force) q.set('force', '1');
+  let r;
+  try { r = await fetch('/api/fs/shares?' + q.toString()).then(x => x.json()); }
+  catch (err) { return { ok: false, error: err.message || '无法连接本机服务' }; }
+  if (!r.ok) {
+    const error = r.error || '读取失败';
+    return { ok: false, error, needCode: !!r.needCode || /连接码/.test(error) };
+  }
+  const shares = (r.shares || []).map(s => ({ ...s, name: s.name || (s.kind === 'disk' ? '磁盘' : '共享目录') }));
+  fstate.shares.set(peerId, shares);
+  return { ok: true, shares };
+}
+
+async function selectDevice(peerId) {
+  const peer = peers.find(p => p.id === peerId);
+  fstate.deviceId = peerId;
+  fstate.sel = null;
+  renderFileDevices();
+  els.shareCrumb.textContent = `${peer?.name || '设备'}`;
+  els.shareStat.textContent = '';
+  els.shareList.innerHTML = '<div class="share-empty">正在读取对方磁盘…</div>';
+  const r = await fetchPeerShares(peerId, '', true);
+  if (fstate.deviceId !== peerId || fstate.sel) return;
+  if (!r.ok) {
+    if (r.needCode && peer) { toast(r.error || '需要连接码', true); openCodeModal(peer, 'files'); return; }
+    els.shareList.innerHTML = `<div class="share-empty err">${escapeHtml(r.error || '读取失败')}</div>`;
+    return;
+  }
+  renderShareRoot(peer, r.shares);
+}
+
+function renderShareRoot(peer, shares) {
+  els.shareCrumb.textContent = `${peer?.name || '设备'}`;
+  els.shareStat.textContent = shares.length ? `${shares.length} 项` : '';
+  const list = els.shareList;
+  list.innerHTML = '';
+  if (!shares.length) {
+    list.innerHTML = '<div class="share-empty">对方没有开放任何磁盘（可能关闭了文件共享，或本机尚未被对方配对）</div>';
+    return;
+  }
+  for (const sh of shares) {
+    const row = document.createElement('div');
+    row.className = 'srow dir';
+    const tp = document.createElement('span'); tp.className = 'stype st-d'; tp.textContent = sh.kind === 'disk' ? '磁盘' : '目录';
+    const nm = document.createElement('span'); nm.className = 'sname'; nm.textContent = sh.name;
+    const hint = document.createElement('span'); hint.className = 'sact-hint'; hint.textContent = '只读';
+    const open = document.createElement('button'); open.className = 'mini'; open.textContent = '打开';
+    row.append(tp, nm, hint, open);
+    row.onclick = () => selectShare(peer.id, sh.id, '', sh.name);
+    list.append(row);
+  }
+}
+
+async function openFilesForPeer(peer) {
+  if (peer.compatible === false) return toast('对方版本过旧，请先用最新包升级', true);
+  if (!peer.online) return toast('设备当前离线', true);
+  if (peer.paired || trusted.includes(peer.id)) {
+    fstate.deviceId = peer.id;
+    fstate.sel = null;
+    showFilesView(true);
+    await refreshFilesView();
+    return;
+  }
+  openCodeModal(peer, 'files');
+}
+async function pairAndOpenFiles(peer, code) {
+  toast('正在验证连接码并读取对方磁盘…');
+  const r = await fetchPeerShares(peer.id, code, true);
+  if (!r.ok) {
+    toast(r.error || '验证失败', true);
+    if (r.needCode) { openCodeModal(peer, 'files'); return; }
+    return;
+  }
+  if (!trusted.includes(peer.id)) { trusted.push(peer.id); saveTrusted(); }
+  toast(`已与「${peer.name}」配对：双方磁盘可只读互读`);
+  fstate.deviceId = peer.id;
+  fstate.sel = null;
+  showFilesView(true);
+  await refreshFilesView();
+}
+
+function sharePeerName(peerId) {
+  if (peerId === self?.deviceId) return '本机';
+  return peers.find(p => p.id === peerId)?.name || String(peerId || '').slice(0, 8);
+}
+function shareRawUrl(sel, path, inline) {
+  const p = new URLSearchParams({ peer: sel.peer, share: sel.share, path });
+  if (inline) p.set('inline', '1');
+  return '/api/fs/raw?' + p.toString();
+}
+function selectShare(peer, share, rel, shareName) {
+  fstate.sel = { peer, share, rel: rel || '', shareName: shareName || '' };
+  fstate.next = ''; fstate.entries = [];
+  loadShareList(false);
+}
+function renderCrumb(sel, r) {
+  const cr = els.shareCrumb;
+  cr.innerHTML = '';
+  const parts = sel.rel ? sel.rel.split('/') : [];
+  const addLink = (text, go, last) => {
+    const a = document.createElement('a');
+    a.href = '#'; a.textContent = text; a.className = last ? 'crumb-cur' : '';
+    if (!last && go) a.onclick = ev => { ev.preventDefault(); go(); };
+    cr.append(a);
+    if (!last) { const sep = document.createElement('span'); sep.className = 'crumb-sep'; sep.textContent = ' / '; cr.append(sep); }
+  };
+  addLink(sharePeerName(sel.peer), () => selectDevice(sel.peer), false);
+  addLink(sel.shareName || r.name || '磁盘', () => selectShare(sel.peer, sel.share, '', sel.shareName), !parts.length);
+  parts.forEach((p, i) => addLink(p, i === parts.length - 1 ? null : () => selectShare(sel.peer, sel.share, parts.slice(0, i + 1).join('/'), sel.shareName), i === parts.length - 1));
+  if (sel.rel) {
+    const up = document.createElement('button'); up.className = 'mini crumb-up'; up.textContent = '上级';
+    up.onclick = () => selectShare(sel.peer, sel.share, parts.slice(0, -1).join('/'), sel.shareName);
+    cr.append(up);
+  }
+}
+function renderShareRows(entries, append) {
+  const sel = fstate.sel;
+  if (!sel) return;
+  const list = els.shareList;
+  if (!append && !entries.length) { list.innerHTML = '<div class="share-empty">空目录</div>'; return; }
+  for (const e of entries) {
+    const row = document.createElement('div');
+    row.className = 'srow' + (e.type === 'd' ? ' dir' : '');
+    const tp = document.createElement('span'); tp.className = 'stype st-' + e.type; tp.textContent = e.denied ? '不可读' : e.type === 'd' ? '目录' : e.type === 'f' ? '文件' : '链接';
+    const nm = document.createElement('span'); nm.className = 'sname'; nm.textContent = e.name;
+    const sz = document.createElement('span'); sz.className = 'ssize'; sz.textContent = e.type === 'f' && !e.denied ? fmtSize(e.size || 0) : '';
+    const tm = document.createElement('span'); tm.className = 'stime';
+    tm.textContent = e.mtime ? new Date(e.mtime).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+    const act = document.createElement('span'); act.className = 'sact';
+    const childPath = sel.rel ? sel.rel + '/' + e.name : e.name;
+    if (e.type === 'd' && !e.denied) {
+      row.onclick = () => selectShare(sel.peer, sel.share, childPath, sel.shareName);
+      const open = document.createElement('button'); open.className = 'mini'; open.textContent = '打开';
+      open.onclick = ev => { ev.stopPropagation(); selectShare(sel.peer, sel.share, childPath, sel.shareName); };
+      act.append(open);
+    } else if (e.type === 'f' && !e.denied) {
+      const fileEntry = { peer: sel.peer, share: sel.share, rel: childPath, name: e.name, size: e.size || 0 };
+      row.className += ' file';
+      row.title = '点击在线预览';
+      row.onclick = () => openPreview(fileEntry);
+      const pv = document.createElement('button'); pv.className = 'mini'; pv.textContent = '预览';
+      pv.title = '在线浏览（图片 / 视频 / PDF / Word / Excel / PPT / 文本等任意类型）';
+      pv.onclick = ev => { ev.stopPropagation(); openPreview(fileEntry); };
+      act.append(pv);
+      const dl = document.createElement('a'); dl.className = 'mini-link'; dl.textContent = '下载'; dl.href = shareRawUrl(sel, childPath, false); dl.setAttribute('download', e.name);
+      dl.onclick = ev => ev.stopPropagation();
+      act.append(dl);
+    } else if (e.type === 'l') {
+      const hint = document.createElement('span'); hint.className = 'sact-hint'; hint.textContent = '链接不跟随';
+      act.append(hint);
+    } else if (e.denied) {
+      const hint = document.createElement('span'); hint.className = 'sact-hint'; hint.textContent = '无权限';
+      act.append(hint);
+    }
+    row.append(tp, nm, sz, tm, act);
+    list.append(row);
+  }
+}
+async function loadShareList(append) {
+  const sel = fstate.sel;
+  if (!sel) return;
+  const seq = ++fstate.listSeq;
+  if (!append) { els.shareList.innerHTML = '<div class="share-empty">正在读取…</div>'; els.shareStat.textContent = ''; }
+  const params = new URLSearchParams({ peer: sel.peer, share: sel.share, path: sel.rel, cursor: append ? (fstate.next || '') : '' });
+  let r;
+  try { r = await fetch('/api/fs/list?' + params.toString()).then(x => x.json()); }
+  catch (err) { r = { ok: false, error: err.message }; }
+  if (seq !== fstate.listSeq) return;
+  if (!r.ok) {
+    if (!append) { els.shareList.innerHTML = `<div class="share-empty err">${escapeHtml(r.error || '读取失败')}</div>`; renderCrumb(sel, {}); }
+    return;
+  }
+  fstate.next = r.next || '';
+  if (r.name && !sel.shareName) sel.shareName = r.name;
+  renderCrumb(sel, r);
+  if (!append) { els.shareList.innerHTML = ''; fstate.entries = []; }
+  fstate.entries.push(...(r.entries || []));
+  renderShareRows(r.entries || [], append);
+  els.shareStat.textContent = `${r.total ?? fstate.entries.length} 项${r.next ? `（已加载 ${fstate.entries.length}）` : ''}`;
+  if (r.next) {
+    const s2 = seq, curSel = sel;
+    setTimeout(() => { if (s2 === fstate.listSeq && fstate.sel === curSel) loadShareList(true); }, 30);
+  }
+}
+
+els.tabDevices.onclick = () => showFilesView(false);
+els.tabFiles.onclick = () => { showFilesView(true); refreshFilesView(); };
+els.filesRefresh.onclick = () => { refreshFilesView(); };
+els.fileShareChk.onchange = async () => {
+  const on = els.fileShareChk.checked;
+  const r = await postJson('/api/settings', { fileShare: on });
+  if (!r.ok) { els.fileShareChk.checked = !on; return toast(r.error || '保存失败', true); }
+  toast(on ? '已开启：已配对的电脑可只读浏览本机磁盘' : '已关闭：其他电脑无法读取本机文件');
+  await refreshFilesView();
+};
+
+// ---------- 安全开关 / 连接码 / 手动添加 / 审计 ----------
+async function saveSettings(patch) {
+  const r = await postJson('/api/settings', patch);
+  if (!r.ok) return toast(r.error || '保存失败', true);
+  settingsRendered = false;
+  if (r.settings) { settings = r.settings; renderSettings(); }
+  toast('设置已保存');
+}
+function openSettings() {
+  els.settingsPanel.classList.remove('hidden');
+  settingsRendered = false;
+  renderSettings();
+  syncAudit(true);
+}
+function closeSettings() { els.settingsPanel.classList.add('hidden'); }
+els.navSettings.onclick = openSettings;
+els.settingsClose.onclick = closeSettings;
+els.settingsBackdrop.onclick = closeSettings;
+window.addEventListener('keydown', ev => { if (ev.key === 'Escape' && !els.settingsPanel.classList.contains('hidden')) closeSettings(); });
+els.optBlock.onchange = () => saveSettings({ blockInbound: els.optBlock.checked });
+els.optViewOnly.onchange = () => saveSettings({ viewOnly: els.optViewOnly.checked });
+els.optRelay.onchange = () => saveSettings({ relay: els.optRelay.checked });
+els.optAutoUpdate.onchange = () => saveSettings({ autoUpdate: els.optAutoUpdate.checked });
+els.updCheckBtn.onclick = async () => {
+  const u = updateInfo || {};
+  els.updCheckBtn.disabled = true;
+  els.updState.textContent = '检查中…'; els.updState.className = 'upd-state'; els.updNote.textContent = '';
+  try {
+    if (u.available && u.phase === 'ready' && u.auto === false) {
+      const r = await postJson('/api/update/apply', {});
+      if (!r.ok) { toast(r.error || '更新失败', true); updateInfo = r; renderUpdate(); }
+      else toast('正在安装新版并重启…');
+      return;
+    }
+    const r = await postJson('/api/update/check', {});
+    updateInfo = r;
+    if (!r.ok) toast('检查更新失败：' + (r.error || '未知错误'), true);
+    else if (r.phase === 'latest') toast('当前已是最新版本 ' + r.current);
+    else if (r.available) toast(`发现新版本 ${r.latest}${r.auto ? '，空闲时自动安装' : '，点击「立即更新」安装'}`);
+    renderUpdate();
+  } catch (err) {
+    toast('检查更新失败：' + (err.message || err), true);
+    els.updCheckBtn.disabled = false;
+  }
+};
+els.saveIdleBtn.onclick = () => {
+  const mins = Math.max(1, Math.min(1440, Number(els.optIdle.value) || 10));
+  saveSettings({ idleTimeoutMs: mins * 60000 });
+};
+els.saveAllowBtn.onclick = () => saveSettings({ allowList: els.optAllow.value.split(/[\s,;]+/).map(s => s.trim()).filter(Boolean) });
+els.savePublicBtn.onclick = () => saveSettings({ publicAddr: els.optPublic.value.trim() });
+els.tempBtn.onclick = async () => {
+  const raw = window.prompt('临时连接码有效分钟数（1 ~ 1440）：', '10');
+  if (raw == null) return;
+  const r = await postJson('/api/code', { action: 'temp', minutes: Number(raw) || 10 });
+  if (!r.ok) return toast(r.error || '生成失败', true);
+  toast(`已生成临时码：${r.temp?.[r.temp.length - 1]?.code || ''}（过期自动失效）`);
+};
+els.revokeTempBtn.onclick = async () => {
+  const r = await postJson('/api/code', { action: 'revoke-temp' });
+  if (r.ok) toast('临时码已全部作废');
+};
+els.rotateBtn.onclick = async () => {
+  const r = await postJson('/api/code', { action: 'rotate' });
+  if (r.ok) toast('连接码已更换（已配对设备仍免码）');
+};
+els.copyCodeBtn.onclick = async () => {
+  const code = codes.code || self?.code;
+  if (!code) return toast('请在目标电脑本机打开控制台查看连接码', true);
+  try { await navigator.clipboard.writeText(code); toast('连接码已复制'); }
+  catch { toast('复制失败，请手动记录：' + code, true); }
+};
+els.kickBtn.onclick = async () => {
+  const r = await postJson('/api/control/kick', {});
+  toast(r.ok ? '已立即断开远程控制' : (r.error || '当前没有控制者'), !r.ok);
+};
+els.manualBtn.onclick = async () => {
+  const addr = els.manualAddr.value.trim();
+  if (!addr) return toast('请输入对方 IP 或 IP:端口', true);
+  els.manualBtn.disabled = true;
+  try {
+    const r = await postJson('/api/manual', { addr });
+    if (!r.ok) return toast(r.error || '添加失败', true);
+    toast('已添加设备 ' + (r.peer?.name || addr) + (r.peer?.relay ? '（可作中继）' : ''));
+    els.manualAddr.value = '';
+  } finally { els.manualBtn.disabled = false; }
+};
+els.manualAddr.addEventListener('keydown', ev => { if (ev.key === 'Enter') els.manualBtn.click(); });
+
+async function syncAudit(force = false) {
+  const now = Date.now();
+  if (!force && now - lastAuditFetch < 2500) return;
+  lastAuditFetch = now;
+  try {
+    const r = await fetch('/api/audit?limit=8').then(x => x.json());
+    const items = r.items || [];
+    if (!items.length) { els.auditList.textContent = '暂无审计记录'; return; }
+    els.auditList.innerHTML = items.map(it => {
+      const d = new Date(it.start || it.ts);
+      const t = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      if (it.kind === 'fs_read') {
+        return `<div class="audit-item"><b>${escapeHtml(it.reader?.name || '?')}</b> 读取 ${escapeHtml(it.share || '共享')}/${escapeHtml(it.path || '')} · ${fmtSize(it.bytes || 0)} · ${t}</div>`;
+      }
+      return `<div class="audit-item"><b>${escapeHtml(it.controller?.name || '?')}</b> · ${t} · ${fmtDur(it.durationMs)} · ${REASON_TEXT[it.reason] || it.reason || ''}${it.path === 'relay' ? ' · 中继' : ''}</div>`;
+    }).join('');
+  } catch {}
+}
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+
+setInterval(() => { if (session) renderSelf(); }, 1000);
+setInterval(() => {
+  if (isFilesOpen()) renderFileDevices();
+  if (!els.settingsPanel.classList.contains('hidden')) syncAudit();
+  if (session && session.status === 'connected' && controller.rtt) updateStatsText(session.stats, controller.rtt);
+}, 2000);
+connectBackend();

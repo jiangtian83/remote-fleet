@@ -1,0 +1,24 @@
+{
+  "name": "remote-fleet",
+  "version": "0.8.0",
+  "private": true,
+  "description": "Remote Fleet peer-v9: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard, one-code read-only disk sharing",
+  "type": "module",
+  "scripts": {
+    "server": "node server/index.js",
+    "agent": "node agent/index.js",
+    "fleet": "node fleet/index.js",
+    "check": "node --check fleet/index.js && node --check fleet/identity.js && node --check fleet/guard.js && node --check fleet/updater.js && node --check fleet/shares.js && node --check fleet/group.js && node --check fleet/fs.js && node --check fleet/console/app.js && node --check fleet/console/viewer.js && node --check fleet/console/office.js && node --check server/index.js && node --check agent/index.js && node --check shared/protocol.js",
+    "smoke": "node scripts/fleet-smoke.mjs",
+    "smoke:share": "node scripts/share-smoke.mjs",
+    "smoke:clip": "node scripts/clip-smoke.mjs",
+    "smoke:files": "node scripts/files-smoke.mjs",
+    "smoke:update": "node scripts/update-smoke.mjs"
+  },
+  "dependencies": {
+    "@nut-tree-fork/nut-js": "^4.2.6",
+    "node-screenshots": "^0.2.9",
+    "sharp": "^0.34.5",
+    "ws": "^8.23.4"
+  }
+}

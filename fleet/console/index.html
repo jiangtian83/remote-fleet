@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Remote Fleet · 一体端</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">RF</span>
+      <div><strong>Remote Fleet</strong><small>远程控制 · 磁盘只读互读</small></div>
+    </div>
+    <nav class="tabs">
+      <button id="tabDevices" class="tab active">设备</button>
+      <button id="tabFiles" class="tab">文件</button>
+    </nav>
+    <span class="badge" id="verTag">v4</span>
+    <div class="spacer"></div>
+    <div class="status"><span id="stateDot" class="dot"></span><span id="stateText">空闲</span></div>
+    <button id="navSettings" class="mini" title="安全开关、中继、手动添加、审计记录">设置</button>
+  </header>
+
+  <main class="layout">
+    <section class="workspace">
+      <div id="overview" class="overview">
+        <div class="self-strip">
+          <div class="self-main">
+            <div class="self-title"><strong id="selfName">…</strong><span id="selfMeta" class="self-meta"></span></div>
+            <div class="self-state" id="selfState">空闲</div>
+            <div id="ctrlBanner" class="ctrl-banner hidden">
+              <div class="ctrl-banner-text" id="ctrlBannerText"></div>
+              <div class="ctrl-banner-sub" id="ctrlBannerSub"></div>
+              <button id="kickBtn" class="danger mini">立即断开</button>
+            </div>
+            <div id="queueNote" class="queue-note hidden"></div>
+          </div>
+          <div class="code-box">
+            <div class="code-label">连接码（对方首次连接或看文件时输入）</div>
+            <div class="code-row">
+              <span id="selfCode" class="code-val">------</span>
+              <button id="copyCodeBtn" class="mini">复制</button>
+            </div>
+            <div id="tempCodeRow" class="temp-row hidden"></div>
+            <div class="code-actions">
+              <button id="tempBtn" class="mini">临时码</button>
+              <button id="revokeTempBtn" class="mini">作废临时码</button>
+              <button id="rotateBtn" class="mini">换码</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section-title">附近设备 <small id="peerHint">自动发现中…</small></div>
+        <div id="grid" class="grid"></div>
+        <div id="empty" class="empty hidden">同网段的电脑运行 Remote Fleet 后会自动出现在这里；跨网段请在「设置」里手动添加地址，或接入任意一台开启中继的节点。</div>
+      </div>
+
+      <div id="session" class="session hidden">
+        <div class="session-bar">
+          <button id="backBtn">← 返回</button>
+          <strong id="sessionTitle">设备</strong>
+          <span id="sessionMeta" class="meta"></span>
+          <span id="badgePath" class="badge hidden"></span>
+          <span id="badgeViewOnly" class="badge warn hidden">仅查看</span>
+          <span id="stats" class="stats">—</span>
+          <div class="spacer"></div>
+          <button id="diagBtn" title="显示诊断面板">诊断</button>
+          <button id="qualityBtn" title="自动升降档 / 锁定最高档">画质：自动</button>
+          <button id="viewOnlyBtn" title="只查看画面，不发送键鼠">仅查看：关</button>
+          <button id="clipBtn" title="再手动把本机剪贴板（文字 / 图片 / 复制的文件）发一次到被控端">发送剪贴板</button>
+          <label class="chk" title="默认开启：你在本机复制的文字 / 图片 / 文件会自动进入被控端剪贴板，到被控机直接按 Ctrl+V / ⌘V 粘贴；被控机复制的也会自动同步回本机剪贴板"><input type="checkbox" id="clipSyncChk">剪贴板互通</label>
+          <button id="uploadBtn">上传文件</button>
+          <button id="filesBtn">下载文件</button>
+          <button id="maxBtn" title="全屏 / 还原（F11）">全屏</button>
+          <button id="releaseBtn" class="danger">释放控制</button>
+        </div>
+        <div class="session-sub">
+          <label>显示器：<select id="displaySel"></select></label>
+          <span class="sub-hint">拖拽文件到画面即可上传到被控端 received/（≤50MB）</span>
+        </div>
+        <div id="filesPanel" class="files-panel hidden"></div>
+        <div id="stage" class="stage" tabindex="-1">
+          <canvas id="screen"></canvas>
+          <button id="fsExit" class="fs-exit hidden" title="退出全屏（Esc）">退出全屏</button>
+          <textarea id="ime" class="ime" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="键盘输入"></textarea>
+          <div id="hint" class="hint">正在连接目标设备…</div>
+          <div id="queueBox" class="overlay hidden">
+            <div id="queueText">排队中…</div>
+            <button id="queueCancel" class="mini">取消排队</button>
+          </div>
+          <div id="reconnBox" class="overlay hidden">连接中断，正在重连…</div>
+          <div id="diagPanel" class="diag hidden"></div>
+          <div id="dropHint" class="drop-hint hidden">松开鼠标：上传到被控端 received/（≤50MB）</div>
+        </div>
+        <div id="uploadBar" class="upload-bar hidden"><div id="uploadFill"></div><span id="uploadText"></span></div>
+      </div>
+
+      <div id="filesView" class="files-view hidden">
+        <div class="files-head">
+          <strong>文件互读</strong>
+          <span class="meta">输入过对方连接码后，双方磁盘自动只读互读，不用再设置共享。</span>
+          <div class="spacer"></div>
+          <label class="chk" title="关闭后，其他电脑无法读取本机任何文件"><input type="checkbox" id="fileShareChk"> 允许对方读我的磁盘（只读）</label>
+          <button id="filesRefresh" class="mini">刷新</button>
+        </div>
+        <div class="files-cols">
+          <aside class="files-side">
+            <div class="side-block">
+              <div class="block-title">可读取的设备</div>
+              <div id="fileDevices" class="file-devices"></div>
+            </div>
+            <div class="side-block">
+              <div class="block-title">我开放给对方的磁盘（只读）</div>
+              <div id="myDiskList" class="disk-list"></div>
+            </div>
+          </aside>
+          <section class="files-main">
+            <div class="files-bar">
+              <div id="shareCrumb" class="crumb">从左侧选择设备</div>
+              <div class="spacer"></div>
+              <span id="shareStat" class="meta"></span>
+            </div>
+            <div id="shareList" class="share-list"></div>
+          </section>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="settingsPanel" class="drawer hidden">
+    <div class="drawer-backdrop" id="settingsBackdrop"></div>
+    <aside class="drawer-box">
+      <div class="drawer-head"><strong>设置</strong><div class="spacer"></div><button id="settingsClose" class="mini">关闭</button></div>
+      <div class="side-section">安全开关（本机生效，持久化）</div>
+      <div class="switch-list">
+        <label class="switch"><input type="checkbox" id="optBlock"><span>禁止远程接管</span></label>
+        <label class="switch"><input type="checkbox" id="optViewOnly"><span>仅查看模式<small>只推画面，禁用键鼠注入</small></span></label>
+        <label class="switch"><input type="checkbox" id="optRelay"><span>允许作为中继转发<small>只转发密文，不解码内容</small></span></label>
+      </div>
+      <div class="field-row">
+        <label>无输入自动释放</label>
+        <input id="optIdle" type="number" min="1" max="1440" step="1" style="width:64px">
+        <span>分钟</span>
+        <button id="saveIdleBtn" class="mini">保存</button>
+      </div>
+      <div class="side-section">仅允许名单内设备控制（设备 ID，逗号分隔）</div>
+      <div class="manual-row">
+        <input id="optAllow" type="text" placeholder="留空不限制" autocomplete="off" spellcheck="false">
+        <button id="saveAllowBtn" class="mini primary">保存</button>
+      </div>
+      <div class="side-section">对外可达地址（跨公网做中继时填写）</div>
+      <div class="manual-row">
+        <input id="optPublic" type="text" placeholder="如 relay.example.com:17600" autocomplete="off" spellcheck="false">
+        <button id="savePublicBtn" class="mini">保存</button>
+      </div>
+      <div class="side-section">手动添加设备 / 中继（跨网段）</div>
+      <div class="manual-row">
+        <input id="manualAddr" type="text" placeholder="IP 或 IP:端口" autocomplete="off" spellcheck="false">
+        <button id="manualBtn" class="primary mini">添加</button>
+      </div>
+      <div class="side-section">软件更新（自动检测新版并升级）</div>
+      <div class="upd-box">
+        <div class="upd-line"><span>当前版本</span><b id="updCur">…</b><span id="updState" class="upd-state">—</span></div>
+        <div class="upd-actions">
+          <label class="switch"><input type="checkbox" id="optAutoUpdate"><span>自动更新到最新版</span></label>
+          <button id="updCheckBtn" class="mini">检查更新</button>
+        </div>
+        <div id="updNote" class="upd-note"></div>
+      </div>
+      <div class="side-section">最近会话与文件读取记录（本机审计）</div>
+      <div id="auditList" class="audit-list"></div>
+      <div class="side-foot">
+        <div>同网段自动发现直连；跨网走中继（端到端加密）</div>
+        <div>首次连接需对方连接码，配对后免码、磁盘只读互读</div>
+        <div>同一时刻：不能同时控人又被控</div>
+      </div>
+    </aside>
+  </div>
+
+  <div id="pvModal" class="pv-modal hidden" role="dialog" aria-modal="true">
+    <div class="pv-box">
+      <div class="pv-head">
+        <span id="pvKind" class="pv-kind">文件</span>
+        <strong id="pvName" class="pv-name"></strong>
+        <span id="pvMeta" class="pv-meta"></span>
+        <div class="spacer"></div>
+        <a id="pvOpen" class="mini-link hidden" target="_blank" rel="noopener">新窗口打开</a>
+        <a id="pvDl" class="mini-link" download>下载</a>
+        <button id="pvClose" class="mini">关闭</button>
+      </div>
+      <div id="pvBody" class="pv-body"></div>
+    </div>
+  </div>
+
+  <div id="codeModal" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-title"><span id="codeModalTitle">远程控制</span> <span id="codeTarget"></span></div>
+      <div class="modal-desc" id="codeModalDesc">首次连接需要目标电脑控制台上显示的 6 位连接码；配对成功后本机长期免码。</div>
+      <input id="codeInput" type="text" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="6 位数字">
+      <div class="modal-actions">
+        <button id="codeCancel">取消</button>
+        <button id="codeOk" class="primary">连接</button>
+      </div>
+    </div>
+  </div>
+
+  <input type="file" id="fileInput" class="hidden">
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

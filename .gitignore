@@ -1,0 +1,23 @@
+# 依赖与构建产物
+node_modules/
+npm-debug.log*
+
+# 运行时数据（配对关系、审计日志、更新备份、下载缓存等）
+data/
+fleet/config.json
+fleet/audit.jsonl
+fleet/clip/
+agent/config.json
+server/state.json
+
+# 冒烟测试临时目录
+.tmp-*
+*.tmp
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp

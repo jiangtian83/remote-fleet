@@ -1,0 +1,3473 @@
+// Remote Fleet 一体端 v2
+// 一个进程 = 网页控制台（仅 loopback）+ 被控端（屏幕采集/键鼠注入）+ wss 节点（设备公钥身份）+ 可选中继（只转发密文）
+// 去中心化：同网段 UDP 发现直连；跨网经任意「允许中继」的节点端到端加密转发，不依赖固定中控机。
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import http from 'node:http';
+import https from 'node:https';
+import tls from 'node:tls';
+import dgram from 'node:dgram';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer, WebSocket } from 'ws';
+import { Monitor } from 'node-screenshots';
+import sharp from 'sharp';
+import { mouse, keyboard, Button, Key, Point } from '@nut-tree-fork/nut-js';
+import { createMacPointer } from '../agent/pointer-mac.js';
+import {
+  loadIdentity, idFromCert, generateEphemeral, importSpki,
+  createE2EChannel, deriveInitiatorShared, deriveResponderShared
+} from './identity.js';
+import { createGuard } from './guard.js';
+import { createUpdater, DEFAULT_UPDATE_URL, parseBuild } from './updater.js';
+import { createFsService } from './fs.js';
+import {
+  sanitizeShare, listDir as listShareDir, openForRead as openShareForRead, listDisks, diskShareIdFor, DEFAULT_EXCLUDES as SHARE_DEFAULT_EXCLUDES, normRel
+} from './shares.js';
+import {
+  emptyGroup, sanitizeGroup, groupSnapshot, mergeGroup, isMember as groupHasMember, pruneInvites,
+  genInviteCode, formatInviteCode, normalizeInviteCode, newGroupId
+} from './group.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const VERSION = 'peer-v9';
+// 互通协议版本：同协议的新版本可以互相控制/读文件（旧版本不认新版本号会显示“需升级”，这是 v6→v7 的老问题）
+const PROTO = 1;
+const KNOWN_BRIDGE_MAX = 8; // 2..8 这些版本号之间协议互通，直接放行
+function peerCompatible(e) {
+  const m = /^peer-v(\d+)/.exec(String((e && e.version) || ''));
+  if (!m) return false;
+  const b = Number(m[1]);
+  if (b >= 2 && b <= KNOWN_BRIDGE_MAX) return true;
+  if (b > KNOWN_BRIDGE_MAX) return Number(e && e.proto) >= PROTO;
+  return false;
+}
+const CONFIG_FILE = process.env.RF_CONFIG || path.join(__dirname, 'config.json');
+const DATA_DIR = path.dirname(CONFIG_FILE);
+const AUDIT_FILE = path.join(DATA_DIR, 'audit.jsonl');
+const RECV_DIR = path.join(DATA_DIR, 'received');
+const SHARE_DIR = path.join(DATA_DIR, 'share');
+const CONSOLE_DIR = path.join(__dirname, 'console');
+const LEASE_MS = 8000;
+const MAX_FILE = 50 * 1024 * 1024;
+const DISPLAY_NAMES = ['省流', '标清', '高清', '超清'];
+// 自适应画质档位：分辨率 / 帧率 / JPEG 质量 / 色度采样
+const LEVELS = Object.freeze([
+  { level: 0, name: '省流', width: 1024, fps: 8, jpeg: 50, chroma: '4:2:0' },
+  { level: 1, name: '标清', width: 1280, fps: 12, jpeg: 62, chroma: '4:2:0' },
+  { level: 2, name: '高清', width: 1600, fps: 15, jpeg: 72, chroma: '4:2:0' },
+  { level: 3, name: '超清', width: 0, fps: 18, jpeg: 76, chroma: '4:2:0' }
+]);
+
+function log(...args) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  console.log(`[fleet ${t}]`, ...args);
+}
+const nowMs = () => Date.now();
+const sha = s => crypto.createHash('sha256').update(String(s)).digest('hex');
+
+// ---------- 配置 ----------
+function loadConfig() {
+  let cfg = {};
+  if (fs.existsSync(CONFIG_FILE)) {
+    try { cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); }
+    catch (err) { console.error('[fleet] bad config, regenerating:', err.message); }
+  }
+  delete cfg.trustTokens; // 旧版共享 token 方案已废弃：信任改为绑定设备公钥身份
+  cfg.name = process.env.RF_NAME || process.env.DEVICE_NAME || cfg.name || os.hostname();
+  if (!/^\d{6}$/.test(String(cfg.code || ''))) cfg.code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  cfg.port = Number(process.env.RF_PORT) || Number(cfg.port) || 17600;
+  cfg.consolePort = Number(process.env.RF_CONSOLE_PORT) || Number(cfg.consolePort) || (cfg.port + 1);
+  cfg.relay = !!cfg.relay;
+  cfg.blockInbound = !!cfg.blockInbound;
+  cfg.viewOnly = !!cfg.viewOnly;
+  cfg.idleTimeoutMs = Number(cfg.idleTimeoutMs) >= 10000 ? Number(cfg.idleTimeoutMs) : 10 * 60 * 1000;
+  cfg.allowList = Array.isArray(cfg.allowList) ? cfg.allowList.map(String) : [];
+  cfg.trustedControllers = Array.isArray(cfg.trustedControllers) ? cfg.trustedControllers.map(String) : [];
+  cfg.trustedTargets = Array.isArray(cfg.trustedTargets) ? cfg.trustedTargets.map(String) : [];
+  cfg.manualPeers = Array.isArray(cfg.manualPeers) ? cfg.manualPeers : [];
+  cfg.tempCodes = Array.isArray(cfg.tempCodes) ? cfg.tempCodes.filter(t => t && /^\d{6}$/.test(t.code)) : [];
+  cfg.displayIndex = Number(process.env.DISPLAY_INDEX ?? cfg.displayIndex ?? 0) || 0;
+  cfg.publicAddr = typeof cfg.publicAddr === 'string' ? cfg.publicAddr : '';
+  cfg.sharesPaused = !!cfg.sharesPaused;
+  cfg.fileShare = cfg.fileShare !== false;       // 默认：已配对设备可只读浏览本机磁盘
+  cfg.clipAutoSync = cfg.clipAutoSync !== false; // 默认：控制会话里双向剪贴板自动互通（文字/图片/文件）
+  cfg.autoUpdate = cfg.autoUpdate !== false;     // 默认：检测到新版自动下载安装并重启
+  cfg.updateUrl = typeof cfg.updateUrl === 'string' && cfg.updateUrl ? cfg.updateUrl : DEFAULT_UPDATE_URL;
+  cfg.hiddenRoots = Array.isArray(cfg.hiddenRoots) ? cfg.hiddenRoots.map(String) : [];
+  cfg.shares = Array.isArray(cfg.shares) ? cfg.shares.map(sanitizeShare).filter(Boolean).slice(0, 64) : [];
+  cfg.group = sanitizeGroup(cfg.group);
+  saveConfig(cfg);
+  return cfg;
+}
+function saveConfig(c) {
+  try { fs.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true }); } catch {}
+  const tmp = CONFIG_FILE + '.tmp';
+  try { fs.writeFileSync(tmp, JSON.stringify(c, null, 2)); fs.renameSync(tmp, CONFIG_FILE); } catch (err) { console.error('[fleet] save config:', err.message); }
+}
+let cfg = loadConfig();
+const identity = loadIdentity({ privateKeyPem: cfg.identityPrivateKey }, (pem, id) => {
+  // 新生成 / 更换设备密钥：旧信任（绑定旧公钥身份）全部作废
+  cfg.identityPrivateKey = pem;
+  const hadTrust = (cfg.trustedControllers?.length || 0) + (cfg.trustedTargets?.length || 0) + (cfg.tempCodes?.length || 0) > 0;
+  cfg.trustedControllers = [];
+  cfg.trustedTargets = [];
+  cfg.tempCodes = [];
+  cfg.group = emptyGroup();   // 换密钥后旧设备群的成员关系（绑定旧公钥身份）作废
+  cfg.shares = [];
+  cfg.hiddenRoots = [];
+  cfg.sharesPaused = false;
+  saveConfig(cfg);
+  log(`已生成设备密钥，设备 ID: ${id}${hadTrust ? '（旧配对信任已全部失效）' : ''}`);
+});
+cfg.identityPrivateKey = identity.privateKeyPem;
+cfg.deviceId = identity.deviceId;
+if (cfg.group.id) {
+  if (!cfg.group.owner) cfg.group.owner = cfg.deviceId;
+  if (!cfg.group.members.some(m => m.id === cfg.deviceId)) {
+    cfg.group.members.push({ id: cfg.deviceId, name: cfg.name, os: os.platform(), role: cfg.group.owner === cfg.deviceId ? 'owner' : 'member', at: nowMs() });
+  }
+}
+saveConfig(cfg);
+
+const state = {
+  mode: 'idle',                 // idle | controlled | controlling
+  control: null,                // 当前控制我的连接
+  queue: [],                    // 等待排队的控制连接
+  controlling: { targetId: '', targetName: '', leaseUntil: 0 },
+  sourceSize: { width: 0, height: 0 },
+  monitors: [],
+  consolePort: cfg.consolePort,
+  primaryHubId: '',
+  selfHubHint: ''
+};
+
+function endControllingMode() {
+  if (state.mode === 'controlling') {
+    state.mode = 'idle';
+    state.controlling = { targetId: '', targetName: '', leaseUntil: 0 };
+  }
+}
+
+// ---------- 屏幕列表 / 采集 ----------
+async function listMonitors() {
+  try {
+    const all = await Monitor.all();
+    state.monitors = all.map((m, i) => ({
+      index: i, id: Number(typeof m.id === 'function' ? m.id() : i),
+      name: String(typeof m.name === 'function' ? m.name() : `显示器 ${i + 1}`),
+      width: Number(m.width()), height: Number(m.height()),
+      primary: !!(typeof m.isPrimary === 'function' && m.isPrimary()),
+      builtin: !!(typeof m.isBuiltin === 'function' && m.isBuiltin()),
+      scale: Number(typeof m.scaleFactor === 'function' ? m.scaleFactor() : 1) || 1
+    }));
+  } catch (err) { console.error('[fleet] monitors:', err.message); }
+  return state.monitors;
+}
+async function refreshSourceSize() {
+  try {
+    const all = await Monitor.all();
+    if (!all.length) return;
+    const m = all[Math.min(cfg.displayIndex || 0, all.length - 1)];
+    state.sourceSize = { width: Number(m.width()), height: Number(m.height()) };
+  } catch (err) { console.error('[fleet] monitor:', err.message); }
+}
+async function getMonitor(index) {
+  const all = await Monitor.all();
+  if (!all.length) throw new Error('no display detected');
+  return all[Math.min(Math.max(0, index | 0), all.length - 1)];
+}
+
+let render = {
+  active: false, display: cfg.displayIndex || 0, level: 1, auto: true, lockMax: false, fpsScale: 1,
+  viewOnly: cfg.viewOnly, reqViewOnly: false
+};
+let captureTimer = null;
+let captureImmediate = null;
+let captureGen = 0;
+const TIMER_HALF_TICK = process.platform === 'win32' ? 8 : 0; // Windows 定时器 15.6ms 粒度：提前半格补偿，帧率才准
+let seq = 0;
+let capturing = false;        // 正在抓帧/编码
+let captureAgain = false;     // 本帧结束后立刻再抓一帧
+let prefetch = null;          // { display, at, promise } 与编码并行预抓的下一帧
+let lastStrongInputAt = 0;    // 最近一次「非移动」注入完成时间：早于它的预抓帧作废
+let inputRefreshPending = false;
+const capStats = { frames: 0, drops: 0, fpsEma: 0, kbpsEma: 0, encodeMs: 0, captureMs: 0, lastFrameAt: 0, lastAdaptAt: 0, stableSince: 0, cooldownUntil: 0, slowStreak: 0 };
+
+function linkBuffered(link) {
+  if (!link) return 0;
+  if (link.ws && typeof link.ws.bufferedAmount === 'number') return link.ws.bufferedAmount;
+  if (typeof link.pendingBytes === 'function') return link.pendingBytes();
+  return 0;
+}
+function dropPrefetch() {
+  if (prefetch) { try { prefetch.promise.catch(() => {}); } catch {} prefetch = null; }
+}
+function stopCapture() {
+  captureGen++;
+  if (captureTimer) { clearTimeout(captureTimer); captureTimer = null; }
+  if (captureImmediate) { clearImmediate(captureImmediate); captureImmediate = null; }
+  captureAgain = false;
+  dropPrefetch();
+  render = { ...render, active: false };
+}
+function scheduleCapture(gen, delay) {
+  if (gen !== captureGen) return;
+  if (captureTimer) { clearTimeout(captureTimer); captureTimer = null; }
+  if (captureImmediate) { clearImmediate(captureImmediate); captureImmediate = null; }
+  if (delay <= 0) { captureImmediate = setImmediate(() => { captureImmediate = null; captureFrame(gen); }); return; }
+  captureTimer = setTimeout(() => { captureTimer = null; captureFrame(gen); }, delay);
+}
+// 点击/按键/滚轮注入完成后立刻补抓一帧：画面反馈不用等下一个帧周期
+function wakeCapture() {
+  if (!render.active) return;
+  if (capturing) { captureAgain = true; return; }
+  scheduleCapture(captureGen, 0);
+}
+function takePrefetched(display) {
+  const p = prefetch;
+  prefetch = null;
+  if (!p) return null;
+  // 预抓帧比最近一次点击/按键还早（或放了太久）：作废，重新抓
+  if (p.display !== display || p.at < lastStrongInputAt + 15 || nowMs() - p.at > 800) { try { p.promise.catch(() => {}); } catch {} return null; }
+  return p.promise;
+}
+function prefetchNext(monitor, display) {
+  if (prefetch) return;
+  try {
+    const p = monitor.captureImage();
+    p.catch(() => {});
+    prefetch = { display, at: nowMs(), promise: p };
+  } catch {}
+}
+function frameStats() {
+  return {
+    level: render.level, name: LEVELS[render.level].name, auto: render.auto, lockMax: render.lockMax,
+    fps: Math.round(Math.max(0.5, render.fpsScale) * LEVELS[render.level].fps * 10) / 10,
+    fpsReal: Math.round(capStats.fpsEma * 10) / 10,
+    kbps: Math.round(capStats.kbpsEma), dropped: capStats.drops,
+    encodeMs: Math.round(capStats.encodeMs), captureMs: Math.round(capStats.captureMs),
+    buffered: Math.round(linkBuffered(state.control?.conn?.link)), viewOnly: render.viewOnly, display: render.display
+  };
+}
+async function captureFrame(gen) {
+  if (gen !== captureGen) return;
+  if (capturing) { captureAgain = true; return; }
+  const conn = state.control && state.control.conn;
+  if (!render.active || !conn || conn.closed || conn.link.closed) return;
+  capturing = true;
+  captureAgain = false;
+  const started = nowMs();
+  let nextDelay = 5;
+  let rescheduled = false;
+  try {
+    const r = render;
+    const lvl = LEVELS[r.level];
+    const fps = Math.max(1, Math.round(lvl.fps * Math.max(0.5, r.fpsScale)));
+    const interval = 1000 / fps;
+    const preBuffered = linkBuffered(conn.link);
+    if (preBuffered > 600 * 1024) {
+      capStats.drops++;
+      maybeAdapt(nowMs(), { skipped: true, buffered: preBuffered });
+      nextDelay = Math.max(10, interval);
+    } else {
+      const tCap = nowMs();
+      const monitor = await getMonitor(r.display);
+      state.sourceSize = { width: Number(monitor.width()), height: Number(monitor.height()) };
+      let img = null;
+      const pre = takePrefetched(r.display);
+      if (pre) { try { img = await pre; } catch { img = null; } }
+      if (!img) img = await monitor.captureImage();
+      const raw = img.toRawSync();
+      const imgW = Number(typeof img.width === 'function' ? img.width() : img.width) || state.sourceSize.width;
+      const imgH = Number(typeof img.height === 'function' ? img.height() : img.height) || state.sourceSize.height;
+      if (gen !== captureGen) return;
+      const captureMs = nowMs() - tCap;
+      prefetchNext(monitor, r.display);   // 编码当前帧的同时，后台已开始抓下一帧
+      const targetW = lvl.width > 0 ? Math.min(lvl.width, imgW) : 0;
+      let pipeline = sharp(raw, { raw: { width: imgW, height: imgH, channels: 4 } });
+      if (targetW && targetW < imgW) pipeline = pipeline.resize({ width: targetW, withoutEnlargement: true });
+      const tEnc = nowMs();
+      const { data: out, info } = await pipeline
+        .jpeg({ quality: lvl.jpeg, chromaSubsampling: lvl.chroma, mozjpeg: false })
+        .toBuffer({ resolveWithObject: true });
+      const encodeMs = nowMs() - tEnc;
+      if (gen !== captureGen || conn !== (state.control && state.control.conn) || conn.closed) return;
+      const now = nowMs();
+      const wireBytes = Math.round(out.length * 1.34);
+      capStats.frames++;
+      if (capStats.lastFrameAt) {
+        const dt = Math.max(1, now - capStats.lastFrameAt);
+        const instFps = Math.min(60, 1000 / dt);
+        capStats.fpsEma = capStats.fpsEma ? capStats.fpsEma * 0.8 + instFps * 0.2 : instFps;
+        const instKbps = (wireBytes * 8 / 1000) * (1000 / dt);
+        capStats.kbpsEma = capStats.kbpsEma ? capStats.kbpsEma * 0.8 + instKbps * 0.2 : instKbps;
+      } else {
+        capStats.kbpsEma = wireBytes * 8 / 1000;
+      }
+      capStats.lastFrameAt = now;
+      capStats.encodeMs = capStats.encodeMs ? capStats.encodeMs * 0.7 + encodeMs * 0.3 : encodeMs;
+      capStats.captureMs = capStats.captureMs ? capStats.captureMs * 0.7 + captureMs * 0.3 : captureMs;
+      conn.send({
+        type: 'frame', seq: ++seq, ts: now, width: info.width, height: info.height,
+        sourceWidth: state.sourceSize.width, sourceHeight: state.sourceSize.height,
+        display: r.display, viewOnly: r.viewOnly, stats: frameStats(), data: out.toString('base64')
+      });
+      maybeAdapt(now, { bytes: out.length, buffered: preBuffered });
+      nextDelay = Math.max(0, interval - (nowMs() - started) - TIMER_HALF_TICK);
+    }
+  } catch (err) {
+    console.error('[fleet] capture:', err.message);
+    nextDelay = 1000;
+  } finally {
+    capturing = false;
+    // 注意：captureAgain 必须在这里处理（包括中途 return 的路径）——上一会话残留的抓帧结束时，
+    // 也要把新会话/输入唤醒挂起的抓帧补上，否则抓帧循环会断掉
+    if (captureAgain) {
+      captureAgain = false;
+      rescheduled = true;
+      if (render.active) scheduleCapture(captureGen, 0);
+    }
+  }
+  if (rescheduled || gen !== captureGen) return;
+  scheduleCapture(gen, nextDelay);
+}
+function maybeAdapt(now, m) {
+  if (!render.auto || render.lockMax) return;
+  const buffered = m.buffered !== undefined ? m.buffered : linkBuffered(state.control?.conn?.link);
+  const lvl = LEVELS[render.level];
+  const targetFps = Math.max(1, lvl.fps * Math.max(0.5, render.fpsScale));
+  if (now < capStats.cooldownUntil) return;
+  if (m.skipped) {
+    capStats.slowStreak++;
+    if (capStats.slowStreak >= 2 && now - capStats.lastAdaptAt > 800) { capStats.lastAdaptAt = now; capStats.slowStreak = 0; stepDown(now, '发送积压'); }
+    return;
+  }
+  // 只用本机可测的信号：发送积压（真拥塞）+ 实际出帧率是否跟得上当前档位
+  // （旧版用跨机时钟算 ackRtt，两台电脑时钟有偏差就会被误判为弱网，一路降档到 1fps 且恢复不了）
+  const behind = capStats.frames >= 4 && capStats.fpsEma > 0 && capStats.fpsEma < targetFps * 0.58;
+  const slow = buffered > 320 * 1024 || behind;
+  const good = buffered < 96 * 1024 && capStats.fpsEma >= targetFps * 0.78;
+  if (process.env.RF_DEBUG_ADAPT) log(`adapt L${render.level} slow=${slow} good=${good} buf=${Math.round(buffered / 1024)}KB fps=${capStats.fpsEma.toFixed(1)}/${targetFps.toFixed(1)} enc=${Math.round(capStats.encodeMs)}ms cap=${Math.round(capStats.captureMs)}ms bytes=${Math.round(m.bytes / 1024)}KB`);
+  if (slow) {
+    capStats.stableSince = 0;
+    capStats.slowStreak++;
+    if (capStats.slowStreak >= 2 && now - capStats.lastAdaptAt > 800) {
+      capStats.lastAdaptAt = now; capStats.slowStreak = 0;
+      stepDown(now, behind ? '本机吃力' : '弱网');
+    }
+    return;
+  }
+  capStats.slowStreak = 0;
+  if (!good) { capStats.stableSince = 0; return; }
+  if (!capStats.stableSince) { capStats.stableSince = now; return; }
+  if (now - capStats.stableSince < 4000) return;
+  capStats.stableSince = now;
+  if (render.fpsScale < 1) {
+    applyRenderConfig({ fpsScale: Math.min(1, +(render.fpsScale + 0.25).toFixed(2)) });
+  } else if (render.level < LEVELS.length - 1) {
+    applyRenderConfig({ level: render.level + 1 });
+    log(`自适应升档 → ${LEVELS[render.level].name}`);
+  }
+  capStats.cooldownUntil = now + 1500;
+}
+function stepDown(now, why) {
+  if (now < capStats.cooldownUntil) return;
+  capStats.cooldownUntil = now + 1500;
+  capStats.stableSince = 0;
+  if (render.level > 0) {
+    applyRenderConfig({ level: render.level - 1 });
+    log(`自适应降档 → ${LEVELS[render.level].name}（${why}）`);
+  } else if (render.fpsScale > 0.5) {
+    applyRenderConfig({ fpsScale: Math.max(0.5, +(render.fpsScale - 0.25).toFixed(2)) });
+    log(`自适应降帧 → ${Math.round(LEVELS[0].fps * render.fpsScale)}fps（${why}）`);
+  }
+}
+function applyRenderConfig(msg) {
+  const prev = render;
+  const next = { ...prev };
+  if (msg.active === false) next.active = false;
+  else {
+    next.active = true;
+    if (msg.lockMax !== undefined) next.lockMax = !!msg.lockMax;
+    if (msg.auto !== undefined) next.auto = !!msg.auto;
+    if (next.lockMax) next.auto = false;
+    let lvl;
+    if (msg.level !== undefined) lvl = Number(msg.level);
+    if (msg.quality === 'thumb') lvl = 0;
+    else if (msg.quality === 'full' && lvl === undefined) lvl = 3;
+    if (lvl !== undefined && Number.isFinite(lvl)) next.level = Math.max(0, Math.min(LEVELS.length - 1, Math.round(lvl)));
+    if (next.lockMax) next.level = LEVELS.length - 1;
+    if (msg.display !== undefined) next.display = Math.max(0, Number(msg.display) | 0);
+    if (msg.fpsScale !== undefined) next.fpsScale = Math.max(0.5, Math.min(1, Number(msg.fpsScale) || 1));
+    if (msg.viewOnly !== undefined) next.viewOnly = !!msg.viewOnly;
+    if (msg.reset === true) { next.fpsScale = 1; next.lockMax = false; }
+    if (next.level !== prev.level) next.fpsScale = 1;
+  }
+  const keys = ['active', 'display', 'level', 'auto', 'lockMax', 'fpsScale', 'viewOnly'];
+  if (!keys.some(k => next[k] !== prev[k])) return;
+  render = next;
+  const structural = next.active !== prev.active || next.display !== prev.display || next.level !== prev.level || next.fpsScale !== prev.fpsScale;
+  if (!render.active) { captureGen++; if (captureTimer) { clearTimeout(captureTimer); captureTimer = null; } if (captureImmediate) { clearImmediate(captureImmediate); captureImmediate = null; } dropPrefetch(); return; }
+  if (next.display !== prev.display) dropPrefetch();
+  if (next.level !== prev.level || next.display !== prev.display || next.fpsScale !== prev.fpsScale) { capStats.fpsEma = 0; capStats.lastFrameAt = 0; }
+  if (next.level !== prev.level || next.display !== prev.display || !prev.active) {
+    capStats.stableSince = nowMs(); capStats.cooldownUntil = nowMs() + 1200; capStats.slowStreak = 0;
+    if (next.level !== prev.level) log(`画质档位 → ${LEVELS[next.level].name}${next.auto ? '（自动）' : ''}`);
+  }
+  if (structural) {
+    captureGen++;
+    if (captureTimer) { clearTimeout(captureTimer); captureTimer = null; }
+    captureAgain = false;
+    scheduleCapture(captureGen, 0);
+  }
+}
+
+// ---------- 键鼠注入 ----------
+const pointerReady = createMacPointer({ log: m => log('pointer:', m) })
+  .then(p => p)
+  .catch(err => { console.error('[fleet] pointer init:', err.message); return null; });
+pointerReady.then(p => {
+  if (p) log('鼠标移动后端: CGWarp 原生助手');
+  else if (process.platform === 'darwin') log('鼠标移动后端: nut-js（若鼠标无法移动，请执行 xcode-select --install 后重启）');
+});
+try { mouse.config.autoDelayMs = 0; } catch {}
+try { keyboard.config.autoDelayMs = 0; } catch {}
+
+const inputQueue = [];
+let inputPumping = false;
+const heldKeys = new Set();
+const heldButtons = new Set();
+function enqueueInput(conn, event) {
+  if (!event || typeof event.action !== 'string') return;
+  const last = inputQueue[inputQueue.length - 1];
+  if (event.action === 'move' && last && last.action === 'move') { inputQueue[inputQueue.length - 1] = event; return; }
+  if (event.action === 'type' && last && last.action === 'type') { last.text = String(last.text || '') + String(event.text || ''); return; }
+  if (event.action !== 'move') inputRefreshPending = true;
+  inputQueue.push(event);
+  pumpInput(conn);
+}
+async function pumpInput(conn) {
+  if (inputPumping) return;
+  inputPumping = true;
+  try {
+    while (inputQueue.length) {
+      const ev = inputQueue.shift();
+      try { await applyInput(ev); }
+      catch (err) {
+        console.error('[fleet] input:', err.message);
+        conn.send({ type: 'input_ack', ok: false, message: err.message, t0: ev.t0 || 0 });
+      }
+      if (ev.action !== 'move') lastStrongInputAt = nowMs();
+    }
+  } finally {
+    inputPumping = false;
+    if (inputQueue.length) pumpInput(conn);
+    else if (inputRefreshPending) { inputRefreshPending = false; wakeCapture(); }
+  }
+}
+async function releaseAllInputs() {
+  inputQueue.length = 0;
+  for (const code of [...heldKeys]) {
+    try { const k = mapKey(code); if (k) await keyboard.releaseKey(k); } catch {}
+  }
+  heldKeys.clear();
+  for (const b of [...heldButtons]) {
+    try { await mouse.releaseButton(buttonOf(b)); } catch {}
+  }
+  heldButtons.clear();
+}
+function mapKey(code) {
+  if (!code) return null;
+  const pick = name => (typeof Key[name] === 'number' ? Key[name] : null);
+  const direct = pick(code);
+  if (direct !== null) return direct;
+  if (/^Key[A-Z]$/.test(code)) return pick(code.slice(3));
+  if (/^Digit[0-9]$/.test(code)) return pick('Num' + code.slice(5));
+  const aliases = {
+    ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right',
+    ShiftLeft: 'LeftShift', ShiftRight: 'RightShift',
+    ControlLeft: 'LeftControl', ControlRight: 'RightControl',
+    AltLeft: 'LeftAlt', AltRight: 'RightAlt',
+    MetaLeft: 'LeftSuper', MetaRight: 'RightSuper',
+    NumpadEnter: 'Enter', Escape: 'Escape',
+    Backquote: 'Grave', BracketLeft: 'LeftBracket', BracketRight: 'RightBracket',
+    NumpadAdd: 'NumPadAdd', NumpadSubtract: 'NumPadSubtract', NumpadMultiply: 'NumPadMultiply', NumpadDivide: 'NumPadDivide'
+  };
+  return pick(aliases[code] || code);
+}
+function buttonOf(name) {
+  if (name === 'right') return Button.RIGHT;
+  if (name === 'middle') return Button.MIDDLE;
+  return Button.LEFT;
+}
+function runCmd(cmd, args, input) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { windowsHide: true });
+    let stderr = '';
+    child.stderr.on('data', d => { stderr += d; });
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code === 0) resolve();
+      else reject(new Error(`${cmd} exit ${code}${stderr ? ': ' + stderr.trim().slice(0, 120) : ''}`));
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(input === undefined ? '' : input, 'utf8');
+  });
+}
+function runCmdOut(cmd, args, timeoutMs = 3000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { windowsHide: true });
+    let out = '', err = '';
+    const timer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error('timeout')); }, timeoutMs);
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.on('error', e => { clearTimeout(timer); reject(e); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve(out.replace(/\r?\n$/, ''));
+      else reject(new Error(`${cmd} exit ${code}: ${err.trim().slice(0, 100)}`));
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end();
+  });
+}
+
+// Windows 剪贴板写入常驻助手（避免每输入一个字冷启动一次 PowerShell）
+let clipHelper = null;
+function spawnClipHelper() {
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    'while($true){',
+    '$l=[Console]::In.ReadLine()',
+    'if($l -eq $null){break}',
+    'try{',
+    '$t=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($l))',
+    'Set-Clipboard -Value $t',
+    "[Console]::Out.WriteLine('ok')",
+    "}catch{[Console]::Out.WriteLine('err')}",
+    '}'
+  ].join('\n');
+  const enc = Buffer.from(script, 'utf16le').toString('base64');
+  const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  const st = { child, alive: true, pending: [], buf: '' };
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    st.buf += chunk;
+    let i;
+    while ((i = st.buf.indexOf('\n')) >= 0) {
+      const line = st.buf.slice(0, i).trim();
+      st.buf = st.buf.slice(i + 1);
+      const p = st.pending.shift();
+      if (p) { clearTimeout(p.timer); p.resolve(line === 'ok'); }
+    }
+  });
+  const die = () => {
+    if (!st.alive) return;
+    st.alive = false;
+    while (st.pending.length) { const p = st.pending.shift(); clearTimeout(p.timer); p.resolve(false); }
+    if (clipHelper === st) clipHelper = null;
+  };
+  child.on('error', die); child.on('exit', die); child.stdin.on('error', die); child.stderr.on('data', () => {});
+  try { child.unref(); } catch {}
+  return st;
+}
+function setClipboardViaHelper(text) {
+  if (process.platform !== 'win32') return Promise.resolve(false);
+  if (!clipHelper || !clipHelper.alive) clipHelper = spawnClipHelper();
+  const st = clipHelper;
+  return new Promise(resolve => {
+    const p = { resolve, timer: null };
+    p.timer = setTimeout(() => {
+      const i = st.pending.indexOf(p);
+      if (i >= 0) st.pending.splice(i, 1);
+      try { st.child.kill(); } catch {}
+      resolve(false);
+    }, 1500);
+    st.pending.push(p);
+    try { st.child.stdin.write(Buffer.from(String(text), 'utf8').toString('base64') + '\n'); }
+    catch { clearTimeout(p.timer); const i = st.pending.indexOf(p); if (i >= 0) st.pending.splice(i, 1); resolve(false); }
+  });
+}
+if (process.platform === 'win32') { try { clipHelper = spawnClipHelper(); } catch {} }
+
+async function setClipboardText(text) {
+  if (process.platform === 'darwin') return runCmd('pbcopy', [], text);
+  if (process.platform === 'win32') {
+    if (await setClipboardViaHelper(text)) return;
+    const b64 = Buffer.from(text, 'utf8').toString('base64');
+    const script = `$t=[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); Set-Clipboard -Value $t`;
+    const enc = Buffer.from(script, 'utf16le').toString('base64');
+    return runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc]);
+  }
+  try { await runCmd('xclip', ['-selection', 'clipboard'], text); }
+  catch { await runCmd('xsel', ['--clipboard', '--input'], text); }
+}
+async function getClipboardText() {
+  if (process.platform === 'darwin') return runCmdOut('pbpaste', []);
+  if (process.platform === 'win32') return runCmdOut('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw", 'utf16le').toString('base64')]);
+  try { return await runCmdOut('xclip', ['-selection', 'clipboard', '-o']); }
+  catch { return await runCmdOut('xsel', ['--clipboard', '--output']); }
+}
+async function pasteFromClipboard() {
+  const mod = process.platform === 'darwin' ? Key.LeftSuper : Key.LeftControl;
+  const v = Key['V'];
+  await keyboard.pressKey(mod);
+  await keyboard.pressKey(v);
+  await new Promise(r => setTimeout(r, 20));
+  await keyboard.releaseKey(v);
+  await keyboard.releaseKey(mod);
+}
+async function typeText(text) {
+  const s = String(text || '');
+  if (!s) return;
+  if (process.platform === 'darwin') {
+    const helper = await pointerReady;
+    if (helper && helper.alive && typeof helper.type === 'function') {
+      if (await helper.type(s)) return;
+    }
+  }
+  await setClipboardText(s);
+  await new Promise(r => setTimeout(r, 15));
+  await pasteFromClipboard();
+}
+async function applyInput(ev) {
+  if (!ev) return;
+  const scaleX = state.sourceSize.width && ev.viewWidth ? state.sourceSize.width / ev.viewWidth : 1;
+  const scaleY = state.sourceSize.height && ev.viewHeight ? state.sourceSize.height / ev.viewHeight : 1;
+  switch (ev.action) {
+    case 'move': {
+      const maxX = Math.max(0, (state.sourceSize.width || 1) - 1);
+      const maxY = Math.max(0, (state.sourceSize.height || 1) - 1);
+      const tx = Math.min(maxX, Math.max(0, Math.round(ev.x * scaleX)));
+      const ty = Math.min(maxY, Math.max(0, Math.round(ev.y * scaleY)));
+      let done = false;
+      const helper = await pointerReady;
+      if (helper && helper.alive) done = await helper.move(tx, ty);
+      if (!done) await mouse.setPosition(new Point(tx, ty));
+      break;
+    }
+    case 'down': { const b = ev.button || 'left'; heldButtons.add(b); await mouse.pressButton(buttonOf(b)); break; }
+    case 'up': { const b = ev.button || 'left'; heldButtons.delete(b); await mouse.releaseButton(buttonOf(b)); break; }
+    case 'wheel':
+      if (ev.deltaY > 0) await mouse.scrollDown(Math.min(10, Math.max(1, Math.round(Math.abs(ev.deltaY) / 100))));
+      else if (ev.deltaY < 0) await mouse.scrollUp(Math.min(10, Math.max(1, Math.round(Math.abs(ev.deltaY) / 100))));
+      break;
+    case 'keyDown': {
+      const key = mapKey(ev.code);
+      if (key) { heldKeys.add(ev.code); await keyboard.pressKey(key); }
+      else if (ev.text && ev.text.length === 1) await keyboard.type(ev.text);
+      break;
+    }
+    case 'keyUp': {
+      heldKeys.delete(ev.code);
+      const key = mapKey(ev.code);
+      if (key) await keyboard.releaseKey(key);
+      break;
+    }
+    case 'type':
+      if (ev.text) await typeText(ev.text);
+      break;
+  }
+}
+
+// ---------- 剪贴板同步（文字 / 图片 / 复制的文件）：支持跨机 Ctrl+V 直接粘贴 ----------
+const CLIP_DIR = path.join(DATA_DIR, 'clip');
+const CLIP_LIMITS = { image: 8 * 1024 * 1024, files: 8, fileBytes: 12 * 1024 * 1024, total: 24 * 1024 * 1024, text: 200000 };
+let clipSelfSetAt = 0;        // 本机刚被程序写入剪贴板的时间
+let clipSelfSig = '';         // 程序写入内容的签名（内容相同不再回环同步）
+let clipSelfTimer = null;
+const clipStatus = { lastApplied: null, lastRead: null, lastSent: null };
+const b64Bytes = s => Math.floor(String(s || '').length * 3 / 4);
+function markClipSelfSet(sig = '') {
+  clipSelfSetAt = nowMs();
+  clipSelfSig = sig || '';
+  if (clipSelfTimer) clearTimeout(clipSelfTimer);
+  clipSelfTimer = setTimeout(() => { clipSelfSig = ''; clipSelfTimer = null; }, 5000);
+  try { clipSelfTimer.unref?.(); } catch {}
+}
+function clipSuppressed() { return nowMs() - clipSelfSetAt < 2200; }
+function clipSummary(p) {
+  if (!p || p.kind === 'none') return null;
+  const out = { kind: p.kind, at: nowMs() };
+  if (p.kind === 'text') { out.length = (p.text || '').length; out.preview = String(p.text || '').slice(0, 40); }
+  else if (p.kind === 'image') { out.mime = p.mime || 'image/png'; out.bytes = b64Bytes(p.data); }
+  else if (p.kind === 'files') { out.count = (p.files || []).length; out.names = (p.files || []).map(f => f.name); out.bytes = (p.files || []).reduce((s, f) => s + b64Bytes(f.data), 0); }
+  else if (p.kind === 'toolarge') out.reason = p.reason || '内容过大';
+  return out;
+}
+function normalizeClipPayload(raw) {
+  const m = raw || {};
+  const kind = String(m.kind || (Array.isArray(m.files) || m.files ? 'files' : m.data ? 'image' : m.text ? 'text' : 'none'));
+  if (kind === 'text') {
+    const text = String(m.text ?? '');
+    return text ? { kind: 'text', text: text.slice(0, CLIP_LIMITS.text) } : { kind: 'none' };
+  }
+  if (kind === 'image') {
+    const data = String(m.data || '');
+    if (!data) return { kind: 'none' };
+    if (b64Bytes(data) > CLIP_LIMITS.image) return { kind: 'toolarge', reason: '图片超过 8MB' };
+    return { kind: 'image', mime: String(m.mime || 'image/png').slice(0, 40), data };
+  }
+  if (kind === 'files') {
+    const list = Array.isArray(m.files) ? m.files : m.files ? [m.files] : [];
+    let total = 0;
+    const out = [];
+    for (const f of list.slice(0, CLIP_LIMITS.files)) {
+      const data = String(f?.data || '');
+      if (!data) continue;
+      const bytes = b64Bytes(data);
+      if (bytes > CLIP_LIMITS.fileBytes) return { kind: 'toolarge', reason: '单个文件超过 12MB' };
+      total += bytes;
+      if (total > CLIP_LIMITS.total) return { kind: 'toolarge', reason: '文件合计超过 24MB' };
+      out.push({ name: String(f.name || 'file').slice(0, 200), data });
+    }
+    return out.length ? { kind: 'files', files: out } : { kind: 'none' };
+  }
+  return { kind: 'none' };
+}
+function filesFromPaths(paths) {
+  const files = []; let total = 0;
+  for (const raw of paths.slice(0, CLIP_LIMITS.files)) {
+    try {
+      const st = fs.statSync(raw);
+      if (!st.isFile()) continue;
+      if (st.size > CLIP_LIMITS.fileBytes) return { kind: 'toolarge', reason: `文件 ${path.basename(raw)} 超过 12MB` };
+      if (total + st.size > CLIP_LIMITS.total) return { kind: 'toolarge', reason: '文件合计超过 24MB' };
+      const b = fs.readFileSync(raw);
+      total += b.length;
+      files.push({ name: path.basename(raw), data: b.toString('base64') });
+    } catch {}
+  }
+  return files.length ? { kind: 'files', files } : { kind: 'none' };
+}
+function materializeClipFiles(files) {
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const batch = path.join(CLIP_DIR, `${stamp}-${crypto.randomBytes(3).toString('hex')}`);
+  fs.mkdirSync(batch, { recursive: true });
+  const paths = [];
+  for (const f of files) {
+    const p = path.join(batch, safeName(f.name));
+    fs.writeFileSync(p, Buffer.from(String(f.data || ''), 'base64'));
+    paths.push(p);
+  }
+  try {
+    const dirs = fs.readdirSync(CLIP_DIR).map(n => path.join(CLIP_DIR, n)).filter(x => { try { return fs.statSync(x).isDirectory(); } catch { return false; } });
+    dirs.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+    for (const old of dirs.slice(30)) { try { fs.rmSync(old, { recursive: true, force: true }); } catch {} }
+  } catch {}
+  return paths;
+}
+function runPsEncoded(script, { env, timeoutMs = 15000, input } = {}) {
+  return new Promise((resolve, reject) => {
+    const enc = Buffer.from(script, 'utf16le').toString('base64');
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', enc], { windowsHide: true, env: env ? { ...process.env, ...env } : process.env });
+    let out = '', err = '';
+    const timer = setTimeout(() => { try { child.kill(); } catch {} reject(new Error('PowerShell 超时')); }, timeoutMs);
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { err += d; });
+    child.on('error', e => { clearTimeout(timer); reject(e); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve(out);
+      else reject(new Error((err || `PowerShell exit ${code}`).trim().slice(0, 160)));
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(input === undefined ? '' : input, 'utf8');
+  });
+}
+
+const WIN_CLIP_READ = `
+$ErrorActionPreference='SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$r=@{kind='none'}
+$files=[System.Windows.Forms.Clipboard]::GetFileDropList()
+if($files -and $files.Count -gt 0){
+  $arr=New-Object System.Collections.ArrayList
+  $tot=0; $too=$false
+  foreach($f in $files){
+    if($arr.Count -ge 8){ $too=$true; break }
+    if(-not (Test-Path -LiteralPath $f -PathType Leaf)){ continue }
+    $fi=Get-Item -LiteralPath $f
+    if($fi.Length -gt 12MB -or ($tot + $fi.Length) -gt 24MB){ $too=$true; continue }
+    $b=[IO.File]::ReadAllBytes($f); $tot += $b.Length
+    [void]$arr.Add(@{name=$fi.Name; data=[Convert]::ToBase64String($b)})
+  }
+  if($arr.Count -gt 0){ $r=@{kind='files'; files=@($arr.ToArray())} }
+  elseif($too){ $r=@{kind='toolarge'; reason='文件过大（单个上限 12MB，合计上限 24MB）'} }
+} elseif([System.Windows.Forms.Clipboard]::ContainsImage()){
+  $img=[System.Windows.Forms.Clipboard]::GetImage()
+  if($img){
+    $ms=New-Object IO.MemoryStream
+    $img.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png)
+    $b=$ms.ToArray()
+    if($b.Length -gt 8MB){ $r=@{kind='toolarge'; reason='图片超过 8MB'} }
+    else { $r=@{kind='image'; mime='image/png'; data=[Convert]::ToBase64String($b)} }
+  }
+} else {
+  $t=[System.Windows.Forms.Clipboard]::GetText()
+  if($t){ $r=@{kind='text'; text=$t} }
+}
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+[Console]::Out.Write(($r | ConvertTo-Json -Compress -Depth 6))
+`;
+const WIN_CLIP_WRITE = `
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$j=[IO.File]::ReadAllText($env:RF_CLIP_FILE, [Text.Encoding]::UTF8) | ConvertFrom-Json
+if($j.kind -eq 'image'){
+  $b=[Convert]::FromBase64String([string]$j.data)
+  $ms=New-Object IO.MemoryStream(,$b)
+  $img=[System.Drawing.Image]::FromStream($ms)
+  $do=New-Object System.Windows.Forms.DataObject
+  $do.SetImage($img)
+  try { $do.SetData('PNG', $false, (New-Object IO.MemoryStream(,$b))) } catch {}
+  [System.Windows.Forms.Clipboard]::SetDataObject($do, $true)
+} elseif($j.kind -eq 'files'){
+  # 同时写入「文件列表」和「路径文本」：资源管理器/Finder 按文件粘贴；聊天输入框等只收文本的应用则粘贴出文件路径
+  $sc=New-Object System.Collections.Specialized.StringCollection
+  $txt=New-Object System.Collections.ArrayList
+  foreach($p in @($j.paths)){ [void]$sc.Add([string]$p); [void]$txt.Add([string]$p) }
+  $do=New-Object System.Windows.Forms.DataObject
+  $do.SetFileDropList($sc)
+  $do.SetText(($txt.ToArray() -join [Environment]::NewLine))
+  [System.Windows.Forms.Clipboard]::SetDataObject($do, $true)
+} else {
+  [System.Windows.Forms.Clipboard]::SetText([string]$j.text)
+}
+`;
+const WIN_CLIP_WATCH = `
+$ErrorActionPreference='SilentlyContinue'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -Namespace RFW -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();'
+function Read-RfClip {
+  $r=@{kind='none'}
+  $files=[System.Windows.Forms.Clipboard]::GetFileDropList()
+  if($files -and $files.Count -gt 0){
+    $arr=New-Object System.Collections.ArrayList
+    $tot=0; $too=$false
+    foreach($f in $files){
+      if($arr.Count -ge 8){ $too=$true; break }
+      if(-not (Test-Path -LiteralPath $f -PathType Leaf)){ continue }
+      $fi=Get-Item -LiteralPath $f
+      if($fi.Length -gt 12MB -or ($tot + $fi.Length) -gt 24MB){ $too=$true; continue }
+      $bb=[IO.File]::ReadAllBytes($f); $tot += $bb.Length
+      [void]$arr.Add(@{name=$fi.Name; data=[Convert]::ToBase64String($bb)})
+    }
+    if($arr.Count -gt 0){ $r=@{kind='files'; files=@($arr.ToArray())} }
+    elseif($too){ $r=@{kind='toolarge'; reason='文件过大'} }
+  } elseif([System.Windows.Forms.Clipboard]::ContainsImage()){
+    $img=[System.Windows.Forms.Clipboard]::GetImage()
+    if($img){
+      $ms=New-Object IO.MemoryStream
+      $img.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png)
+      $bb=$ms.ToArray()
+      if($bb.Length -gt 8MB){ $r=@{kind='toolarge'; reason='图片超过 8MB'} }
+      else { $r=@{kind='image'; mime='image/png'; data=[Convert]::ToBase64String($bb)} }
+    }
+  } else {
+    $t=[System.Windows.Forms.Clipboard]::GetText()
+    if($t){ $r=@{kind='text'; text=$t} }
+  }
+  return $r
+}
+$last=[uint32][RFW.U]::GetClipboardSequenceNumber()
+[Console]::OutputEncoding=[Text.Encoding]::UTF8
+[Console]::Out.WriteLine('ready')
+[Console]::Out.Flush()
+while($true){
+  try {
+    $seq=[RFW.U]::GetClipboardSequenceNumber()
+    if($seq -ne $last){
+      $last=$seq
+      $r=Read-RfClip
+      if($r.kind -ne 'none'){
+        $j=$r | ConvertTo-Json -Compress -Depth 6
+        [Console]::Out.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($j)))
+        [Console]::Out.Flush()
+      }
+    }
+  } catch {}
+  Start-Sleep -Milliseconds 250
+}
+`;
+const MAC_CLIP_READ = `
+ObjC.import('AppKit');
+var pb = $.NSPasteboard.generalPasteboard;
+var types = [];
+try { if (pb.types) types = ObjC.deepUnwrap(pb.types); } catch (e) {}
+var out = { kind: 'none' };
+try {
+  var items = pb.pasteboardItems;
+  if (items && items.count) {
+    var paths = [];
+    for (var i = 0; i < items.count && paths.length < 8; i++) {
+      var u = items.objectAtIndex(i).stringForType('public.file-url');
+      if (u && u.js) { try { var p = $.NSURL.URLWithString(u.js).path; if (p && p.js) paths.push(p.js); } catch (e2) {} }
+    }
+    if (paths.length) out = { kind: 'files', paths: paths };
+  }
+} catch (e) {}
+function b64Of(d) { try { if (!d) return ''; var s = d.base64EncodedStringWithOptions(0); return s && s.js ? s.js : ''; } catch (e) { return ''; } }
+if (out.kind === 'none') {
+  var img = '';
+  try { if (types.indexOf('public.png') >= 0) img = b64Of(pb.dataForType('public.png')); } catch (e) {}
+  if (!img) { try { if (types.indexOf('public.tiff') >= 0) { var tt = pb.dataForType('public.tiff'); if (tt) { var rep = $.NSBitmapImageRep.imageRepWithData(tt); if (rep) img = b64Of(rep.representationUsingTypeProperties(4, $({}))); } } } catch (e) {} }
+  if (img) out = { kind: 'image', mime: 'image/png', data: img };
+}
+if (out.kind === 'none') {
+  try { var st = pb.stringForType('public.utf8-plain-text'); if (st && st.js) out = { kind: 'text', text: st.js }; } catch (e) {}
+}
+JSON.stringify(out);
+`;
+const asEsc = s => String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+async function winReadClipboard() {
+  const out = await runPsEncoded(WIN_CLIP_READ, { timeoutMs: 15000 });
+  const s = (out || '').trim();
+  if (!s) return { kind: 'none' };
+  return JSON.parse(s);
+}
+async function winWriteClipboard(p) {
+  let payload;
+  if (p.kind === 'files') payload = { kind: 'files', paths: materializeClipFiles(p.files) };
+  else if (p.kind === 'image') payload = { kind: 'image', data: p.data };
+  else payload = { kind: 'text', text: p.text };
+  const tmp = path.join(os.tmpdir(), `rf-clip-${crypto.randomBytes(6).toString('hex')}.json`);
+  fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8');
+  try { await runPsEncoded(WIN_CLIP_WRITE, { env: { RF_CLIP_FILE: tmp }, timeoutMs: 15000 }); }
+  finally { try { fs.unlinkSync(tmp); } catch {} }
+  return payload;
+}
+async function macReadClipboard() {
+  const out = await runCmdOut('osascript', ['-l', 'JavaScript', '-e', MAC_CLIP_READ], 8000);
+  let r; try { r = JSON.parse((out || '').trim() || '{}'); } catch { return { kind: 'none' }; }
+  if (r.kind === 'files' && Array.isArray(r.paths)) return filesFromPaths(r.paths);
+  return r;
+}
+async function macWriteClipboard(p) {
+  if (p.kind === 'image') {
+    const tmp = path.join(os.tmpdir(), `rf-clip-${crypto.randomBytes(6).toString('hex')}.png`);
+    fs.writeFileSync(tmp, Buffer.from(p.data, 'base64'));
+    try { await runCmd('osascript', ['-e', `set the clipboard to (read (POSIX file "${asEsc(tmp)}") as «class PNGf»)`]); }
+    finally { try { fs.unlinkSync(tmp); } catch {} }
+    return;
+  }
+  if (p.kind === 'files') {
+    const paths = materializeClipFiles(p.files);
+    const list = paths.map(x => `POSIX file "${asEsc(x)}"`).join(', ');
+    await runCmd('osascript', ['-e', `set the clipboard to ${paths.length > 1 ? `{${list}}` : list}`]);
+  }
+}
+async function linuxReadClipboard() {
+  try {
+    const uris = await runCmdOut('xclip', ['-selection', 'clipboard', '-t', 'text/uri-list', '-o']);
+    const paths = String(uris || '').split(/\r?\n/).filter(l => l.startsWith('file://')).map(l => { try { return decodeURIComponent(l.replace(/^file:\/\//, '')); } catch { return ''; } }).filter(Boolean);
+    if (paths.length) { const r = filesFromPaths(paths); if (r.kind !== 'none') return r; }
+  } catch {}
+  const t = await getClipboardText();
+  return t ? { kind: 'text', text: t } : { kind: 'none' };
+}
+async function linuxWriteClipboard(p) {
+  if (p.kind === 'image') {
+    const tmp = path.join(os.tmpdir(), `rf-clip-${crypto.randomBytes(6).toString('hex')}.png`);
+    fs.writeFileSync(tmp, Buffer.from(p.data, 'base64'));
+    try { await runCmd('xclip', ['-selection', 'clipboard', '-t', 'image/png', '-i', tmp]); }
+    finally { try { fs.unlinkSync(tmp); } catch {} }
+    return;
+  }
+  if (p.kind === 'files') throw new Error('Linux 版暂不支持文件剪贴板，可改用文件上传');
+}
+
+async function readLocalClipboard() {
+  let p;
+  try {
+    if (process.platform === 'win32') p = await winReadClipboard();
+    else if (process.platform === 'darwin') p = await macReadClipboard();
+    else p = await linuxReadClipboard();
+  } catch (err) {
+    log('读取剪贴板失败: ' + (err.message || err));
+    p = { kind: 'none' };
+  }
+  const norm = normalizeClipPayload(p);
+  clipStatus.lastRead = clipSummary(norm);
+  return norm;
+}
+async function applyLocalClipboard(raw) {
+  const p = normalizeClipPayload(raw);
+  if (p.kind === 'none') return { ok: false, error: '剪贴板内容为空' };
+  if (p.kind === 'toolarge') return { ok: false, error: p.reason || '内容过大' };
+  const sig = sha(JSON.stringify(p));
+  markClipSelfSet(sig);
+  try {
+    if (p.kind === 'text') await setClipboardText(p.text);
+    else if (process.platform === 'win32') await winWriteClipboard(p);
+    else if (process.platform === 'darwin') await macWriteClipboard(p);
+    else await linuxWriteClipboard(p);
+    markClipSelfSet(sig);
+    clipStatus.lastApplied = clipSummary(p);
+    return { ok: true, kind: p.kind, summary: clipStatus.lastApplied };
+  } catch (err) {
+    return { ok: false, error: err.message || '写入剪贴板失败' };
+  }
+}
+
+// 剪贴板变化监听（控制端自动推送 / 被控端自动回传 共用）：mode = 'ctl' | 'tgt' | null
+const clipWatch = { mode: null, timer: null, child: null, conn: null, onPayload: null, lastSig: '', ready: false };
+function stopClipWatch() {
+  if (clipWatch.timer) { clearInterval(clipWatch.timer); clipWatch.timer = null; }
+  if (clipWatch.child) { try { clipWatch.child.kill(); } catch {} clipWatch.child = null; }
+  clipWatch.mode = null; clipWatch.conn = null; clipWatch.onPayload = null; clipWatch.lastSig = ''; clipWatch.ready = false;
+}
+function stopClipWatcher() { stopClipWatch(); }
+function startClipWatch(mode, onPayload) {
+  stopClipWatch();
+  clipWatch.mode = mode; clipWatch.onPayload = onPayload;
+  const emit = p => {
+    if (!clipWatch.onPayload) return;
+    const sig = sha(JSON.stringify(p));
+    if (sig === clipWatch.lastSig) return;
+    clipWatch.lastSig = sig;
+    if (sig === clipSelfSig) return;                                   // 程序自己刚写入的同样内容，不再回环
+    if (p.kind === 'image' && nowMs() - clipSelfSetAt < 2400) return;  // 图片重编码后字节不同，用短窗口抑制自写回环
+    clipWatch.onPayload(p);
+  };
+  if (process.platform === 'win32') {
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', Buffer.from(WIN_CLIP_WATCH, 'utf16le').toString('base64')], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const st = { buf: '' };
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      st.buf += chunk;
+      let i;
+      while ((i = st.buf.indexOf('\n')) >= 0) {
+        const line = st.buf.slice(0, i).trim();
+        st.buf = st.buf.slice(i + 1);
+        if (!line || clipWatch.child !== child) continue;
+        if (line === 'ready') { clipWatch.ready = true; continue; }
+        let p;
+        try { p = JSON.parse(Buffer.from(line, 'base64').toString('utf8')); } catch { continue; }
+        p = normalizeClipPayload(p);
+        if (p.kind === 'none' || p.kind === 'toolarge') continue;
+        emit(p);
+      }
+    });
+    child.on('error', () => {});
+    child.on('exit', () => { if (clipWatch.child === child) clipWatch.child = null; });
+    clipWatch.child = child;
+  } else {
+    let primed = false;
+    let polling = false;
+    const poll = async () => {
+      if (polling || clipWatch.mode !== mode) return;
+      polling = true;
+      try {
+        const p = await readLocalClipboard();
+        if (clipWatch.mode !== mode) return;
+        if (!primed) { primed = true; clipWatch.lastSig = sha(JSON.stringify(p)); clipWatch.ready = true; return; }
+        if (p.kind === 'none' || p.kind === 'toolarge') return;
+        emit(p);
+      } catch {} finally { polling = false; }
+    };
+    poll();
+    clipWatch.timer = setInterval(poll, 650);
+    clipWatch.timer.unref();
+  }
+}
+// 被控端：控制端显式订阅 clipSync 后，本机剪贴板变化回传给控制端
+function startClipWatcher(conn) {
+  startClipWatch('tgt', p => {
+    if (clipWatch.conn === conn && !conn.closed) { try { conn.send({ type: 'clip', ...p }); } catch {} }
+  });
+  clipWatch.conn = conn;
+}
+// 控制端：自动同步开关打开后，本机剪贴板（文字/图片/文件）变化自动发到被控端
+function startCtlClipWatcher() {
+  startClipWatch('ctl', p => {
+    if (ctl.state !== 'connected' || !ctl.claimed || !ctl.clipAuto) return;
+    pushLocalClipboardToTarget(false, p);
+  });
+}
+function stopCtlClipWatcher() { if (clipWatch.mode === 'ctl') stopClipWatch(); }
+let clipPushBusy = false;
+let clipPushAgain = false;
+function clipWhatText(p) {
+  const s = clipSummary(p) || {};
+  if (p.kind === 'image') return `图片（${s.bytes >= 1048576 ? (s.bytes / 1048576).toFixed(1) + 'MB' : Math.max(1, Math.round(s.bytes / 1024)) + 'KB'}）`;
+  if (p.kind === 'files') return `文件 ${s.count} 个（${s.names.slice(0, 3).join('、')}${s.count > 3 ? '…' : ''}）`;
+  return `文本（${(p.text || '').length} 字）`;
+}
+async function pushLocalClipboardToTarget(manual, preloaded) {
+  if (!ctl.claimed || !ctl.link || ctl.link.closed) { if (manual) toastConsole('尚未取得控制权', true); return; }
+  if (clipPushBusy) { clipPushAgain = true; return; }   // 正在读/发：结束后再补发一次最新剪贴板
+  clipPushBusy = true;
+  try {
+    const p = preloaded || await readLocalClipboard();
+    if (p.kind === 'none') { if (manual) toastConsole('本机剪贴板为空（支持文字、图片、复制的文件）'); return; }
+    if (p.kind === 'toolarge') { if (manual) toastConsole('剪贴板内容过大，未发送：' + (p.reason || '超出上限'), true); return; }
+    if (!ctl.claimed || !ctl.link || ctl.link.closed) return;
+    ctl.clipPendingToast = {
+      text: `${manual ? '已发送' : '已同步'}${clipWhatText(p)}到被控端剪贴板，到被控机按 Ctrl+V / ⌘V 即可粘贴`,
+      at: nowMs()
+    };
+    ctlSend({ type: 'clip_to', ...p });
+    clipStatus.lastSent = clipSummary(p);
+  } catch (err) {
+    if (manual) toastConsole('读取本机剪贴板失败：' + (err.message || err), true);
+  } finally {
+    clipPushBusy = false;
+    if (clipPushAgain) { clipPushAgain = false; setTimeout(() => { if (ctl.claimed) pushLocalClipboardToTarget(false); }, 60); }
+  }
+}
+
+// ---------- 审计账本（只存会话元数据，不存按键内容；不上传） ----------
+let auditOpen = null;
+function auditStart(control) {
+  auditOpen = { ts: new Date().toISOString(), controller: { name: control.name, deviceId: control.deviceId }, path: control.conn.link.path || '', start: control.startedAt };
+}
+function auditEnd(control, reason, durationMs) {
+  if (!auditOpen) return;
+  const rec = { ts: auditOpen.ts, controller: auditOpen.controller, path: auditOpen.path, start: auditOpen.start, end: Date.now(), durationMs, reason };
+  auditOpen = null;
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.appendFileSync(AUDIT_FILE, JSON.stringify(rec) + '\n'); } catch (err) { console.error('[fleet] audit:', err.message); }
+}
+function readAudit(limit) {
+  try {
+    const lines = fs.readFileSync(AUDIT_FILE, 'utf8').split('\n').filter(Boolean);
+    return lines.slice(-Math.max(1, Math.min(500, limit || 50))).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean).reverse();
+  } catch { return []; }
+}
+
+// ---------- 控制台消息通道 ----------
+const consoleClients = new Set();
+function sendConsole(obj) {
+  if (!consoleClients.size) return;
+  const data = JSON.stringify(obj);
+  for (const c of consoleClients) if (c.readyState === 1 && c.bufferedAmount < 4 * 1024 * 1024) { try { c.send(data); } catch {} }
+}
+function toastConsole(message, err = false) { sendConsole({ type: 'toast', message, err }); }
+
+// ---------- 身份校验与连接限速 ----------
+const ipFails = new Map(); // ip/deviceKey → {count, blockedUntil}
+function authKeyOf(link) { return link.path === 'relay' ? 'relay:' + link.remoteId : (link.remoteIp || 'unknown'); }
+function isBlocked(key) {
+  const r = ipFails.get(key);
+  if (!r) return false;
+  if (r.blockedUntil && nowMs() < r.blockedUntil) return true;
+  if (r.blockedUntil && nowMs() >= r.blockedUntil) { ipFails.delete(key); return false; }
+  return false;
+}
+function recordAuthFail(key) {
+  const r = ipFails.get(key) || { count: 0, blockedUntil: 0 };
+  r.count += 1;
+  if (r.count >= 10) { r.blockedUntil = nowMs() + 5 * 60 * 1000; r.count = 0; log(`来源 ${key} 连续验证失败，冷却 5 分钟`); }
+  ipFails.set(key, r);
+}
+function pruneTempCodes() {
+  const now = nowMs();
+  cfg.tempCodes = cfg.tempCodes.filter(t => t && t.exp > now);
+}
+function validCodes() {
+  pruneTempCodes();
+  return [cfg.code, ...cfg.tempCodes.map(t => t.code)];
+}
+function codeInfo() {
+  pruneTempCodes();
+  return { code: cfg.code, temp: cfg.tempCodes.map(t => ({ code: t.code, exp: t.exp })) };
+}
+const AUTH_FAIL_TEXT = '验证失败：连接码错误或已失效';
+
+function isGroupMember(id) { return !!id && groupHasMember(cfg.group, id); }
+function isGroupOwner(id) { return !!cfg.group.id && cfg.group.owner === id; }
+// 已配对 = 任一方输入过对方连接码完成配对（或被对方信任）；配对是双向的：双方磁盘默认只读互读
+function isTrustedPeer(id) { return !!id && (cfg.trustedControllers.includes(id) || cfg.trustedTargets.includes(id)); }
+function fsAllowedPeer(id) { return cfg.fileShare !== false && (isGroupMember(id) || isTrustedPeer(id)); }
+
+function addTrustedController(id, how = '远程控制') {
+  if (!id || cfg.trustedControllers.includes(id)) return;
+  cfg.trustedControllers.push(id);
+  if (cfg.trustedControllers.length > 100) cfg.trustedControllers = cfg.trustedControllers.slice(-100);
+  saveConfig(cfg);
+  log(`新设备配对成功（${how}）: ${id.slice(0, 8)}${cfg.fileShare !== false ? '，已互开只读磁盘' : ''}`);
+  broadcastState();
+}
+function authFailOnce(conn, key, link) {
+  conn.authFails = (conn.authFails || 0) + 1;
+  recordAuthFail(key);
+  link.send({ type: 'auth_ack', ok: false, error: AUTH_FAIL_TEXT });
+  if (conn.authFails >= 5) link.close(4003, 'too many attempts');
+}
+
+// 数据通道（只允许读文件，不等于远程接管：conn.authed 保持 false）
+function grantGroupAuth(conn, msg) {
+  conn.groupAuthed = true;
+  conn.remoteName = String(msg.name || conn.remoteId.slice(0, 8)).slice(0, 60);
+  conn.send({ type: 'auth_ack', ok: true, group: true, deviceId: cfg.deviceId, name: cfg.name, os: os.platform(), arch: os.arch(), version: VERSION });
+  try { conn.send({ type: 'group_sync', group: groupSnapshot(cfg.group) }); } catch {}
+  if (cfg.fileShare !== false) ensureAutoShares().catch(() => {});
+}
+
+function handleAuth(conn, msg) {
+  const link = conn.link;
+  if (conn.authed) { grantAuth(conn, msg); return; }
+  const key = authKeyOf(link);
+  if (isBlocked(key)) { link.send({ type: 'auth_ack', ok: false, error: AUTH_FAIL_TEXT }); return; }
+  const wantFiles = !!msg.group;
+  const code = String(msg.code || '').trim();
+  if (cfg.group.id && cfg.group.removed[link.remoteId]) {
+    link.send({ type: 'auth_ack', ok: false, error: wantFiles ? '你已被移出设备群' : AUTH_FAIL_TEXT });
+    return;
+  }
+  if (wantFiles) {
+    if (fsAllowedPeer(link.remoteId)) { grantGroupAuth(conn, msg); return; }
+    if (cfg.fileShare === false && (isGroupMember(link.remoteId) || isTrustedPeer(link.remoteId))) {
+      link.send({ type: 'auth_ack', ok: false, error: '对方已关闭文件共享（只读）' });
+      return;
+    }
+    if (code && validCodes().includes(code)) {
+      ipFails.delete(key);
+      addTrustedController(link.remoteId, '文件互读');
+      grantGroupAuth(conn, msg);
+      return;
+    }
+    if (code) { authFailOnce(conn, key, link); return; }
+    link.send({ type: 'auth_ack', ok: false, needCode: true, error: '需要连接码：请输入对方电脑上显示的 6 位连接码' });
+    return;
+  }
+  if (cfg.blockInbound) { link.send({ type: 'auth_ack', ok: false, error: '对方已禁止远程接管' }); return; }
+  if (cfg.allowList.length && !cfg.allowList.includes(link.remoteId)) { link.send({ type: 'auth_ack', ok: false, error: '对方仅允许名单内设备控制' }); return; }
+  if (cfg.trustedControllers.includes(link.remoteId)) { grantAuth(conn, msg); return; }
+  if (code && validCodes().includes(code)) {
+    ipFails.delete(key);
+    addTrustedController(link.remoteId, '远程控制');
+    grantAuth(conn, msg);
+    return;
+  }
+  if (code) { authFailOnce(conn, key, link); return; }
+  link.send({ type: 'auth_ack', ok: false, needCode: true, error: AUTH_FAIL_TEXT });
+}
+function grantAuth(conn, msg) {
+  conn.authed = true;
+  conn.remoteName = String(msg.name || conn.remoteId.slice(0, 8)).slice(0, 60);
+  conn.link.send({
+    type: 'auth_ack', ok: true, deviceId: cfg.deviceId, name: cfg.name,
+    os: os.platform(), arch: os.arch(), screen: state.sourceSize, monitors: state.monitors,
+    version: VERSION, proto: PROTO, state: state.mode, viewOnly: cfg.viewOnly, relay: cfg.relay,
+    idleTimeoutMs: cfg.idleTimeoutMs
+  });
+}
+
+// ---------- 被控端：连接会话（PeerConn） ----------
+const guard = createGuard({ log: m => log(m) });
+const updater = createUpdater({
+  version: VERSION, dataDir: DATA_DIR, rootDir: path.join(__dirname, '..'), log,
+  isIdle: () => state.mode === 'idle' && !state.control,
+  getAutoUpdate: () => cfg.autoUpdate !== false,
+  getUrl: () => process.env.RF_UPDATE_URL || cfg.updateUrl || DEFAULT_UPDATE_URL,
+  onChange: u => { try { sendConsole({ type: 'update', update: u }); } catch {} }
+});
+
+function connectKickUrl() { return `http://127.0.0.1:${state.consolePort}/api/control/kick`; }
+function createPeerConn(link) {
+  const conn = {
+    id: crypto.randomUUID(), link, authed: false, groupAuthed: false, authFails: 0, closed: false, queued: false,
+    remoteId: link.remoteId, remoteName: '', upload: null, fsHandles: null,
+    send(obj) { link.send(obj); }
+  };
+  link.onMessage = msg => handleConnMessage(conn, msg);
+  link.onClose = () => handleConnClose(conn);
+  peerConns.add(conn);
+  return conn;
+}
+function handleConnClose(conn) {
+  conn.closed = true;
+  peerConns.delete(conn);
+  conn.upload?.stream?.destroy();
+  conn.upload = null;
+  try { fsSvc.closeConn(conn); } catch {}
+  const qi = state.queue.indexOf(conn);
+  if (qi >= 0) { state.queue.splice(qi, 1); broadcastQueue(); }
+  if (state.control && state.control.conn === conn) endControl('link-closed');
+}
+function broadcastQueue() {
+  state.queue.forEach((c, i) => { if (!c.closed) c.send({ type: 'queue', position: i + 1, current: state.control?.name || '' }); });
+}
+function handleConnMessage(conn, msg) {
+  const link = conn.link;
+  switch (msg.type) {
+    case 'ping': link.send({ type: 'pong' }); return;
+    case 'auth': handleAuth(conn, msg); return;
+    case 'group_join': handleGroupJoin(conn, msg); return;
+    case 'claim': break;
+    default: break;
+  }
+  if (!conn.authed && conn.groupAuthed) {
+    if (fsSvc.handleServerMessage(conn, msg)) return;
+    if (handleGroupMessage(conn, msg)) return;
+    link.send({ type: 'error', message: '不支持的操作' });
+    return;
+  }
+  if (!conn.authed) { link.send({ type: 'error', message: '未通过验证' }); return; }
+  switch (msg.type) {
+    case 'claim': handleClaim(conn, msg); return;
+    case 'subscribe': {
+      if (!state.control || state.control.conn !== conn) return;
+      if (msg.clipSync !== undefined) {
+        // 已在监听且是同一控制端时不重启（否则每次调画质/仅查看都会打断监听）
+        if (msg.clipSync) { if (!(clipWatch.mode === 'tgt' && clipWatch.conn === conn)) startClipWatcher(conn); }
+        else if (clipWatch.mode === 'tgt' && clipWatch.conn === conn) stopClipWatcher();
+      }
+      if (msg.viewOnly !== undefined) state.control.reqViewOnly = !!msg.viewOnly;
+      state.control.viewOnly = cfg.viewOnly || state.control.reqViewOnly;
+      applyRenderConfig({
+        active: true, level: msg.level, quality: msg.quality, lockMax: msg.lockMax, auto: msg.auto,
+        display: msg.display, fpsScale: msg.fpsScale, reset: msg.reset === true, viewOnly: state.control.viewOnly
+      });
+      return;
+    }
+    case 'input': {
+      if (!state.control || state.control.conn !== conn) return;
+      const ev = msg.event;
+      if (!ev || typeof ev.action !== 'string') return;
+      const t0 = Number(ev.t0) || 0;
+      const now = nowMs();
+      state.control.lastInputAt = now;
+      if (state.control.viewOnly || cfg.viewOnly) {
+        conn.send({ type: 'input_ack', ok: false, viewOnly: true, message: '仅查看模式：输入已禁用', t0 });
+        return;
+      }
+      conn.send({ type: 'input_ack', ok: true, t0 });
+      enqueueInput(conn, ev);
+      return;
+    }
+    case 'release': {
+      if (state.control && state.control.conn === conn) {
+        conn.send({ type: 'claim_ack', ok: true, released: true });
+        endControl('released-by-controller');
+      } else {
+        const qi = state.queue.indexOf(conn);
+        if (qi >= 0) { state.queue.splice(qi, 1); broadcastQueue(); }
+        conn.send({ type: 'claim_ack', ok: true, released: true });
+      }
+      return;
+    }
+    case 'clip_to': {
+      if (!state.control || state.control.conn !== conn) return;
+      const raw = msg.kind ? { kind: msg.kind, text: msg.text, mime: msg.mime, data: msg.data, files: msg.files } : { kind: 'text', text: String(msg.text || '') };
+      applyLocalClipboard(raw).then(
+        r => {
+          if (r.ok) {
+            const p = normalizeClipPayload(raw);
+            clipWatch.lastSig = sha(JSON.stringify(p));   // 避免把刚同步来的内容再回传
+            conn.send({ type: 'clip_ack', ok: true, kind: r.kind });
+          } else conn.send({ type: 'clip_ack', ok: false, error: r.error });
+        },
+        err => conn.send({ type: 'clip_ack', ok: false, error: err.message })
+      );
+      return;
+    }
+    case 'file_begin': handleFileBegin(conn, msg); return;
+    case 'file_chunk': handleFileChunk(conn, msg); return;
+    case 'file_end': handleFileEnd(conn, msg); return;
+    case 'file_list': {
+      if (!state.control || state.control.conn !== conn) return;
+      conn.send({ type: 'files', list: listSharedFiles() });
+      return;
+    }
+    case 'file_get': {
+      if (!state.control || state.control.conn !== conn) return;
+      sendFileToController(conn, msg);
+      return;
+    }
+    case 'bye': link.close(); return;
+  }
+}
+function handleClaim(conn, msg) {
+  if (conn === state.control?.conn) return conn.send({ type: 'claim_ack', ok: true, viewOnly: state.control.viewOnly });
+  if (conn.queued) return;
+  if (state.control) {
+    state.queue.push(conn);
+    conn.queued = true;
+    conn.send({ type: 'claim_ack', ok: false, queued: true, position: state.queue.length, current: state.control.name });
+    broadcastQueue();
+    log(`${conn.remoteName || conn.remoteId.slice(0, 8)} 请求接管：已排队（第 ${state.queue.length} 位）`);
+    return;
+  }
+  grantClaim(conn, msg);
+}
+function grantClaim(conn, msg) {
+  conn.queued = false;
+  const q = state.queue.indexOf(conn);
+  if (q >= 0) state.queue.splice(q, 1);
+  state.mode = 'controlled';
+  const control = {
+    conn, deviceId: conn.remoteId, name: conn.remoteName || conn.remoteId.slice(0, 8),
+    startedAt: nowMs(), lastInputAt: nowMs(),
+    reqViewOnly: !!msg.viewOnly, viewOnly: cfg.viewOnly || !!msg.viewOnly, path: conn.link.path
+  };
+  state.control = control;
+  render = { active: false, display: cfg.displayIndex || 0, level: 1, auto: true, lockMax: false, fpsScale: 1, viewOnly: control.viewOnly, reqViewOnly: control.reqViewOnly };
+  dropPrefetch(); captureAgain = false; lastStrongInputAt = 0; inputRefreshPending = false;
+  Object.assign(capStats, { frames: 0, drops: 0, fpsEma: 0, kbpsEma: 0, encodeMs: 0, captureMs: 0, lastFrameAt: 0, lastAdaptAt: 0, stableSince: nowMs(), cooldownUntil: nowMs() + 1000, slowStreak: 0 });
+  auditStart(control);
+  const guarded = guard.start({ controllerName: control.name, kickUrl: connectKickUrl(), parentPid: process.pid });
+  conn.send({ type: 'claim_ack', ok: true, granted: true, viewOnly: control.viewOnly, monitors: state.monitors, idleTimeoutMs: cfg.idleTimeoutMs, path: control.path, guarded });
+  log(`${control.name}（${conn.remoteId.slice(0, 8)}）接管本机，路径: ${control.path}`);
+  applyRenderConfig({ active: true, level: 1, lockMax: false, auto: true, display: render.display, viewOnly: control.viewOnly });
+  broadcastState();
+}
+function endControl(reason, opts = {}) {
+  const control = state.control;
+  if (!control) return;
+  const durationMs = nowMs() - control.startedAt;
+  state.control = null;
+  if (state.mode === 'controlled') state.mode = 'idle';
+  stopCapture();
+  guard.stop();
+  stopClipWatcher();
+  releaseAllInputs();
+  auditEnd(control, reason, durationMs);
+  log(`远程控制结束（${reason}），被控 ${Math.round(durationMs / 1000)}s`);
+  const conn = control.conn;
+  if (!conn.closed) {
+    try { conn.send({ type: 'ended', reason, message: reasonText(reason) }); } catch {}
+    try { conn.link.close(1000, reason); } catch {}
+  }
+  conn.closed = true;
+  if (!opts.noPromote) promoteQueue();
+  broadcastState();
+  try { updater.noteIdle(); } catch {}
+}
+function promoteQueue() {
+  while (state.queue.length) {
+    const next = state.queue.shift();
+    next.queued = false;
+    if (next.closed || next.link.closed) continue;
+    log(`队列推进：${next.remoteName || next.remoteId.slice(0, 8)} 接管本机`);
+    grantClaim(next, { viewOnly: false });
+    return;
+  }
+}
+function localKick(reason = 'kicked-by-local') {
+  if (!state.control) return { ok: false, error: '当前没有被控' };
+  endControl(reason);
+  return { ok: true };
+}
+function reasonText(reason) {
+  switch (reason) {
+    case 'released-by-controller': return '已释放控制';
+    case 'kicked-by-local': return '被控端已立即断开你的控制';
+    case 'idle-timeout': return '长时间无操作，已自动释放控制';
+    case 'blocked-by-switch': return '对方开启了「禁止远程接管」，已断开';
+    case 'link-closed': return '连接已断开';
+    default: return '会话已结束';
+  }
+}
+
+// ---------- 文件传输（≤50MB，拖拽上传到被控端 received/，下载被控端 share/ 与 received/） ----------
+function safeName(name) {
+  let n = path.basename(String(name || 'file')).replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/^\.+/, '_').slice(0, 120);
+  return n || 'file';
+}
+function uniquePath(dir, name) {
+  try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+  let p = path.join(dir, name);
+  if (!fs.existsSync(p)) return p;
+  const ext = path.extname(name);
+  const base = name.slice(0, name.length - ext.length);
+  for (let i = 1; i < 1000; i++) {
+    p = path.join(dir, `${base} (${i})${ext}`);
+    if (!fs.existsSync(p)) return p;
+  }
+  return path.join(dir, `${base}-${Date.now()}${ext}`);
+}
+function listSharedFiles() {
+  const out = [];
+  for (const [dir, kind] of [[SHARE_DIR, 'share'], [RECV_DIR, 'received']]) {
+    try {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!ent.isFile()) continue;
+        try {
+          const st = fs.statSync(path.join(dir, ent.name));
+          out.push({ name: ent.name, size: st.size, mtime: st.mtimeMs, dir: kind });
+        } catch {}
+      }
+    } catch {}
+  }
+  out.sort((a, b) => b.mtime - a.mtime);
+  return out.slice(0, 200);
+}
+function handleFileBegin(conn, msg) {
+  if (!state.control || state.control.conn !== conn) return;
+  conn.upload?.stream?.destroy();
+  conn.upload = null;
+  const size = Number(msg.size) || 0;
+  const id = String(msg.id || '');
+  if (!id || size < 0 || size > MAX_FILE) { conn.send({ type: 'file_error', id, error: `文件超过上限 ${Math.round(MAX_FILE / 1024 / 1024)}MB` }); return; }
+  const safe = safeName(msg.name);
+  const dest = uniquePath(RECV_DIR, safe);
+  let stream;
+  try { stream = fs.createWriteStream(dest); } catch (err) { conn.send({ type: 'file_error', id, error: err.message }); return; }
+  const up = { id, safe, dest, size, received: 0, stream, lastNameSent: 0, done: false };
+  conn.upload = up;
+  stream.on('error', err => { conn.send({ type: 'file_error', id, error: err.message }); if (conn.upload === up) conn.upload = null; });
+  conn.send({ type: 'file_ack', id, ok: true, name: safe });
+  if (size === 0) handleFileEnd(conn, { id });
+}
+function handleFileChunk(conn, msg) {
+  const up = conn.upload;
+  if (!up || up.id !== msg.id || up.done) return;
+  let buf;
+  try { buf = Buffer.from(String(msg.data || ''), 'base64'); } catch { return; }
+  up.received += buf.length;
+  if (up.received > MAX_FILE) { up.stream.destroy(); conn.send({ type: 'file_error', id: up.id, error: '超过大小上限' }); conn.upload = null; return; }
+  up.stream.write(buf);
+  if (up.received - up.lastNameSent > 512 * 1024 || up.received >= up.size) {
+    up.lastNameSent = up.received;
+    conn.send({ type: 'file_progress', id: up.id, received: up.received, total: up.size });
+  }
+}
+function handleFileEnd(conn, msg) {
+  const up = conn.upload;
+  if (!up || up.id !== msg.id || up.done) return;
+  up.done = true;
+  conn.upload = null;
+  const finish = () => {
+    conn.send({ type: 'file_done', id: up.id, name: path.basename(up.dest), size: up.received, dir: 'received', fullPath: up.dest });
+    log(`已接收文件 ${path.basename(up.dest)}（${Math.round(up.received / 1024)}KB）`);
+  };
+  up.stream.end(() => { try { finish(); } catch {} });
+}
+function sendFileToController(conn, msg) {
+  const id = String(msg.id || '');
+  const name = safeName(msg.name);
+  const dir = msg.dir === 'received' ? RECV_DIR : SHARE_DIR;
+  const file = path.join(dir, name);
+  let st;
+  try { st = fs.statSync(file); } catch { conn.send({ type: 'file_error', id, error: '文件不存在或已被移走' }); return; }
+  if (!st.isFile()) { conn.send({ type: 'file_error', id, error: '不是文件' }); return; }
+  if (st.size > MAX_FILE) { conn.send({ type: 'file_error', id, error: '文件超过 50MB 上限' }); return; }
+  let fh;
+  try { fh = fs.openSync(file, 'r'); } catch (err) { conn.send({ type: 'file_error', id, error: err.message }); return; }
+  let seqNo = 0, offset = 0;
+  const CHUNK = 96 * 1024;
+  const pump = () => {
+    if (conn.closed || conn.link.closed) { try { fs.closeSync(fh); } catch {} return; }
+    const buf = Buffer.alloc(Math.min(CHUNK, st.size - offset));
+    let n = 0;
+    try { if (buf.length) n = fs.readSync(fh, buf, 0, buf.length, offset); } catch { n = 0; }
+    if (buf.length && n <= 0) { try { fs.closeSync(fh); } catch {} conn.send({ type: 'file_error', id, error: '读取失败' }); return; }
+    const data = n ? buf.subarray(0, n) : Buffer.alloc(0);
+    offset += n;
+    const last = offset >= st.size;
+    conn.send({ type: 'file_data', id, name, seq: ++seqNo, data: data.toString('base64'), last, size: st.size });
+    if (last) { try { fs.closeSync(fh); } catch {} return; }
+    setTimeout(pump, 8);
+  };
+  pump();
+}
+
+// ---------- 连接（link）抽象：直连 wss 或中继 E2E ----------
+function isLanAddr(a) {
+  const addr = String(a || '').replace(/^::ffff:/, '');
+  if (addr === '127.0.0.1' || addr === '::1') return true;
+  const m = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(addr);
+  if (!m) return false;
+  const [a1, a2] = [Number(m[1]), Number(m[2])];
+  return a1 === 10 || (a1 === 172 && a2 >= 16 && a2 <= 31) || (a1 === 192 && a2 === 168);
+}
+function rawSend(ws, obj) { if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(JSON.stringify(obj)); } catch {} } }
+function makeDirectLink(ws, remoteId, pathKind) {
+  const link = {
+    kind: 'direct', path: pathKind || 'direct', remoteId, ws, closed: false, remoteIp: '', onMessage: null, onClose: null,
+    send(obj) { if (!link.closed) rawSend(ws, obj); },
+    close(code = 1000, reason = '') { if (link.closed) return; link.closed = true; try { ws.close(code, reason); } catch {} },
+    handleRaw(msg) { if (link.onMessage) link.onMessage(msg); },
+    handleClose() { if (link.closed) return; link.closed = true; const cb = link.onClose; link.onClose = null; if (cb) cb(); }
+  };
+  ws.on('message', raw => { let msg; try { msg = JSON.parse(raw.toString('utf8')); } catch { return; } if (msg && typeof msg.type === 'string') link.handleRaw(msg); });
+  ws.on('close', () => link.handleClose());
+  ws.on('error', () => {});
+  return link;
+}
+const relayLinks = new Map(); // sid → link
+function makeRelayLink(conn, remoteId, sid, channel) {
+  const link = {
+    kind: 'relay', path: 'relay', remoteId, sid, channel, closed: false, onMessage: null, onClose: null,
+    remoteIp: 'relay:' + remoteId,
+    send(obj) {
+      if (link.closed) return;
+      try { relaySendTo(conn, remoteId, { ...channel.encrypt(obj), sid }, undefined); } catch {}
+    },
+    close(code = 1000, reason = '') {
+      if (link.closed) return;
+      link.closed = true;
+      relayLinks.delete(sid);
+      conn.links?.delete(link);
+      const cb = link.onClose; link.onClose = null;
+      if (cb) cb();
+    },
+    pendingBytes() { return conn.ws && typeof conn.ws.bufferedAmount === 'number' ? conn.ws.bufferedAmount : 0; }
+  };
+  if (!conn.links) conn.links = new Set();
+  conn.links.add(link);
+  return link;
+}
+
+// ---------- 中继（Hub，仅转发密文，不持有会话密钥） ----------
+const hubClients = new Map(); // nodeId → { ws, nodeId, self, entries }
+function handleRelaySocket(ws, nodeId) {
+  if (!cfg.relay) { rawSend(ws, { type: 'relay_err', fatal: true, error: '该节点未开启中继' }); try { ws.close(4004, 'relay disabled'); } catch {} return; }
+  const client = { ws, nodeId, self: null, entries: [] };
+  ws.on('message', raw => {
+    let m; try { m = JSON.parse(raw.toString('utf8')); } catch { return; }
+    if (!m || typeof m.type !== 'string') return;
+    switch (m.type) {
+      case 'relay_hello': {
+        if (m.deviceId !== nodeId) { try { ws.close(4003, 'identity mismatch'); } catch {} return; }
+        client.self = m.self && m.self.id === nodeId ? m.self : null;
+        client.entries = Array.isArray(m.entries) ? m.entries : [];
+        hubClients.set(nodeId, client);
+        rawSend(ws, { type: 'relay_ready', hubId: cfg.deviceId, entries: buildRelaySnapshot() });
+        log(`中继: ${String(client.self?.name || nodeId.slice(0, 8))} 已接入`);
+        break;
+      }
+      case 'dir_advert': {
+        if (m.self && m.self.id === nodeId) client.self = m.self;
+        if (Array.isArray(m.entries)) client.entries = m.entries;
+        break;
+      }
+      case 'relay_to': {
+        const target = hubClients.get(String(m.to || ''));
+        if (!target || target.ws.readyState !== WebSocket.OPEN) { rawSend(ws, { type: 'relay_err', nonce: m.nonce, error: 'offline' }); break; }
+        rawSend(target.ws, { type: 'relay_from', from: nodeId, payload: m.payload });
+        break;
+      }
+      case 'ping': rawSend(ws, { type: 'pong' }); break;
+    }
+  });
+  const drop = () => { if (hubClients.get(nodeId) === client) { hubClients.delete(nodeId); log(`中继: ${nodeId.slice(0, 8)} 断开`); } };
+  ws.on('close', drop);
+  ws.on('error', () => {});
+  ws.on('pong', () => { client.alive = true; });
+}
+function buildRelaySnapshot() {
+  const map = new Map();
+  const put = (e) => {
+    if (!e || !e.id) return;
+    const prev = map.get(e.id) || {};
+    const next = { ...prev, ...e, id: e.id, addrs: mergeAddrs(prev.addrs, e.addrs) };
+    if (!e.hub && prev.hub) next.hub = prev.hub;
+    map.set(e.id, next);
+  };
+  put({ ...selfEntry(), hub: cfg.deviceId, addrs: ownAddrs().filter(a => a.src !== 'loopback') });
+  for (const c of hubClients.values()) {
+    if (c.self) put({ ...c.self, hub: cfg.deviceId, addrs: (c.self.addrs || []).filter(a => a.src !== 'loopback') });
+    for (const e of c.entries) put(e);
+  }
+  return [...map.values()].map(({ _seen, ...e }) => e);
+}
+setInterval(() => {
+  if (!cfg.relay || !hubClients.size) return;
+  const data = JSON.stringify({ type: 'dir', hubId: cfg.deviceId, entries: buildRelaySnapshot() });
+  for (const c of hubClients.values()) if (c.ws.readyState === WebSocket.OPEN && c.ws.bufferedAmount < 512 * 1024) { try { c.ws.send(data); } catch {} }
+}, 1500).unref();
+function closeHubClients() {
+  for (const c of hubClients.values()) { try { rawSend(c.ws, { type: 'relay_err', fatal: true, error: '中继已关闭' }); c.ws.close(4004, 'relay disabled'); } catch {} }
+  hubClients.clear();
+}
+
+// ---------- 中继客户端池 + 端到端加密会话 ----------
+const relayPool = new Map();     // hubId → { hubId, ws, ready, pending: Map, links:Set }
+const relayDialing = new Map();  // hubId → Promise
+const relayHandshakes = new Map(); // sid → { resolve, reject, timer, targetId, conn, eph }
+let relayRefreshTimer = null;
+let relayDialSeq = 0;
+
+function mergeAddrs(a, b) {
+  const out = [];
+  const seen = new Set();
+  for (const x of [...(a || []), ...(b || [])]) {
+    if (!x || !x.host || !x.port) continue;
+    const host = String(x.host), port = Number(x.port);
+    const key = `${host}:${port}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ host, port, src: x.src || 'lan' });
+  }
+  return out;
+}
+function normalizeAddrs(list) { return mergeAddrs([], Array.isArray(list) ? list : []); }
+function lanAddresses() {
+  const out = [];
+  const ifs = os.networkInterfaces();
+  for (const key of Object.keys(ifs)) {
+    for (const ni of ifs[key] || []) {
+      if (ni.family !== 'IPv4' || ni.internal) continue;
+      out.push(ni.address);
+    }
+  }
+  return out;
+}
+function ownAddrs() {
+  const out = [{ host: '127.0.0.1', port: cfg.port, src: 'loopback' }];
+  for (const ip of lanAddresses()) out.push({ host: ip, port: cfg.port, src: 'lan' });
+  if (cfg.publicAddr) {
+    const [h, p] = cfg.publicAddr.split(':');
+    out.push({ host: h, port: Number(p) || cfg.port, src: 'manual' });
+  }
+  return mergeAddrs([], out);
+}
+function selfEntry() {
+  return {
+    id: cfg.deviceId, name: cfg.name, os: os.platform(), arch: os.arch(),
+    screen: state.sourceSize, monitors: state.monitors.length, port: cfg.port,
+    state: state.mode, version: VERSION, proto: PROTO, relay: !!cfg.relay, relayPort: cfg.port,
+    addrs: ownAddrs(), hub: cfg.relay ? cfg.deviceId : state.selfHubHint || undefined
+  };
+}
+function selfAdvert() {
+  return { ...selfEntry(), addrs: ownAddrs().filter(a => a.src !== 'loopback') };
+}
+
+function relaySendTo(conn, to, payload, nonce) {
+  if (!conn || !conn.ws || conn.ws.readyState !== WebSocket.OPEN) throw new Error('中继连接不可用');
+  const out = { type: 'relay_to', to, payload };
+  if (nonce) out.nonce = nonce;
+  conn.ws.send(JSON.stringify(out));
+}
+function relayCandidates() {
+  const map = new Map();
+  const add = (id, addrs) => {
+    if (!id) return;
+    const cur = map.get(id) || { id, addrs: [] };
+    cur.addrs = mergeAddrs(cur.addrs, addrs);
+    map.set(id, cur);
+  };
+  if (cfg.relay) add(cfg.deviceId, ownAddrs());
+  const now = nowMs();
+  for (const e of lanPeers.values()) if (e.relay && now - e.lastSeen < 9000) add(e.id, [{ host: e.host, port: e.relayPort || e.port, src: 'lan' }]);
+  for (const e of manualPeers.values()) if (e.relay && e.online) add(e.id, [{ host: e.host, port: e.relayPort || e.port, src: 'manual' }]);
+  for (const e of remoteDir.values()) if (e.relay && now - (e._seen || 0) < 15000) add(e.id, normalizeAddrs(e.addrs));
+  for (const [id, r] of relayNodes) add(id, r.addrs);
+  if (!cfg.relay) map.delete(cfg.deviceId);
+  return [...map.values()].filter(c => c.addrs.length).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+function relayNodeAddrs(hubId) {
+  const cands = relayCandidates().find(c => c.id === hubId);
+  return cands ? cands.addrs : [];
+}
+function scheduleRelayRefresh(delay = 400) {
+  if (relayRefreshTimer) return;
+  relayRefreshTimer = setTimeout(() => { relayRefreshTimer = null; refreshPrimaryRelay().catch(() => {}); }, delay);
+}
+async function refreshPrimaryRelay() {
+  const cands = relayCandidates();
+  if (!cands.length) { state.primaryHubId = ''; return; }
+  const cur = state.primaryHubId && relayPool.get(state.primaryHubId);
+  if (cur && cur.ready) return;
+  for (const c of cands) {
+    try {
+      await ensureRelayConn(c.id);
+      state.primaryHubId = c.id;
+      log(`已接入中继: ${c.id.slice(0, 8)}（主中继）`);
+      sendDirAdvertAll();
+      return;
+    } catch {}
+  }
+  state.primaryHubId = '';
+}
+async function dialRelaySocket(hubId) {
+  const cands = relayCandidates().find(c => c.id === hubId);
+  let addrs = cands ? cands.addrs : [];
+  if (hubId === cfg.deviceId) addrs = [...addrs].sort((a, b) => (a.src === 'loopback' ? -1 : 0) - (b.src === 'loopback' ? -1 : 0));
+  else addrs = addrs.filter(a => a.src !== 'loopback');
+  if (!addrs.length) throw new Error('没有该中继的可用地址');
+  let lastErr = null;
+  for (const a of addrs) {
+    try { return await connectWss(a.host, a.port, '/relay', hubId, 3000); }
+    catch (err) { lastErr = err; }
+  }
+  throw lastErr || new Error('中继不可达');
+}
+function ensureRelayConn(hubId) {
+  const cur = relayPool.get(hubId);
+  if (cur && cur.ready && cur.ws && cur.ws.readyState === WebSocket.OPEN) return Promise.resolve(cur);
+  if (relayDialing.has(hubId)) return relayDialing.get(hubId);
+  const p = (async () => {
+    const ws = await dialRelaySocket(hubId);
+    const conn = { hubId, ws, ready: false, pending: new Map(), links: new Set() };
+    await new Promise((resolve, reject) => {
+      let done = false;
+      const timer = setTimeout(() => { if (!done) { done = true; reject(new Error('中继握手超时')); } }, 4000);
+      const finish = err => {
+        if (done) return;
+        done = true; clearTimeout(timer);
+        if (err) reject(err); else resolve();
+      };
+      ws.on('message', raw => {
+        let m; try { m = JSON.parse(raw.toString('utf8')); } catch { return; }
+        if (!m || typeof m.type !== 'string') return;
+        if (m.type === 'relay_ready') { conn.ready = true; finish(); onRelayConnMessage(conn, m); return; }
+        if (m.type === 'relay_err' && m.fatal) { finish(new Error(m.error || '中继不可用')); try { ws.close(); } catch {} return; }
+        onRelayConnMessage(conn, m);
+      });
+      ws.on('close', () => { finish(new Error('中继连接已关闭')); if (conn.ready) handleRelayConnClosed(conn); });
+      ws.on('error', () => {});
+      rawSend(ws, { type: 'relay_hello', deviceId: cfg.deviceId, self: selfAdvert(), entries: lanAdvert() });
+    });
+    relayPool.set(hubId, conn);
+    return conn;
+  })();
+  relayDialing.set(hubId, p);
+  const clear = () => { if (relayDialing.get(hubId) === p) relayDialing.delete(hubId); };
+  p.then(clear, clear);
+  return p;
+}
+function handleRelayConnClosed(conn) {
+  if (relayPool.get(conn.hubId) === conn) relayPool.delete(conn.hubId);
+  for (const p of conn.pending.values()) { clearTimeout(p.timer); p.reject(new Error('中继连接中断')); }
+  conn.pending.clear();
+  for (const link of [...conn.links]) { try { link.close(); } catch {} }
+  if (state.primaryHubId === conn.hubId) { state.primaryHubId = ''; scheduleRelayRefresh(300); }
+}
+function onRelayConnMessage(conn, m) {
+  switch (m.type) {
+    case 'relay_ready':
+    case 'dir': handleDirectory(m.entries, conn.hubId); return;
+    case 'relay_from': handleRelayFrom(conn, String(m.from || ''), m.payload); return;
+    case 'relay_err': {
+      if (m.fatal) { log('中继提示: ' + (m.error || '不可用')); return; }
+      const p = m.nonce && conn.pending.get(m.nonce);
+      if (p) { conn.pending.delete(m.nonce); clearTimeout(p.timer); p.reject(new Error(m.error === 'offline' ? '目标不在该中继' : (m.error || '中继错误'))); }
+      return;
+    }
+  }
+}
+function sendDirAdvertAll() {
+  const msg = JSON.stringify({ type: 'dir_advert', self: selfAdvert(), entries: lanAdvert() });
+  for (const conn of relayPool.values()) if (conn.ready && conn.ws.readyState === WebSocket.OPEN && conn.ws.bufferedAmount < 256 * 1024) { try { conn.ws.send(msg); } catch {} }
+}
+function handleDirectory(entries, hubId) {
+  if (!Array.isArray(entries)) return;
+  const now = nowMs();
+  for (const e of entries) {
+    if (!e || !e.id) continue;
+    if (e.id === cfg.deviceId) { if (e.hub) state.selfHubHint = e.hub; continue; }
+    remoteDir.set(e.id, { ...e, addrs: normalizeAddrs(e.addrs), _seen: now });
+  }
+  scheduleRelayRefresh(500);
+}
+function handleRelayFrom(conn, from, payload) {
+  if (!payload || typeof payload !== 'object') return;
+  if (payload.t === 'eo') { handleRelayEo(conn, from, payload); return; }
+  if (payload.t === 'eo_ack') {
+    const hs = relayHandshakes.get(String(payload.sid || ''));
+    if (!hs || hs.conn !== conn) return;
+    try {
+      const peerEph = importSpki(payload.pub);
+      const peerStatic = importSpki(payload.spub);
+      if (peerStatic.id !== hs.targetId) throw new Error('目标身份校验失败');
+      const shared = deriveInitiatorShared(hs.eph.privateKey, peerEph.der, peerStatic.der, identity.privateKey);
+      const channel = createE2EChannel(shared, 'initiator');
+      const link = makeRelayLink(conn, from, payload.sid, channel);
+      relayLinks.set(payload.sid, link);
+      hs.resolve(link);
+    } catch (err) { hs.reject(err); }
+    return;
+  }
+  if (payload.t === 'e') {
+    const link = relayLinks.get(String(payload.sid || ''));
+    if (!link || link.closed) return;
+    const msg = link.channel.decrypt(payload);
+    if (msg && link.onMessage) link.onMessage(msg);
+  }
+}
+function handleRelayEo(conn, from, payload) {
+  try {
+    const sid = String(payload.sid || '');
+    if (!sid || relayLinks.has(sid)) return;
+    const peerStatic = importSpki(payload.spub);
+    if (peerStatic.id !== from) return; // 自证身份：静态公钥指纹必须等于来源设备 ID
+    const peerEph = importSpki(payload.pub);
+    const eph = generateEphemeral();
+    const shared = deriveResponderShared(eph.privateKey, peerEph.der, peerStatic.der, identity.privateKey);
+    const channel = createE2EChannel(shared, 'responder');
+    relaySendTo(conn, from, { t: 'eo_ack', sid, pub: eph.spkiDer.toString('base64'), spub: identity.spkiB64 }, sid);
+    const link = makeRelayLink(conn, from, sid, channel);
+    relayLinks.set(sid, link);
+    createPeerConn(link);
+  } catch (err) { log('中继握手失败:', err.message); }
+}
+function relayHandshakeAsController(conn, targetId) {
+  return new Promise((resolve, reject) => {
+    const sid = crypto.randomBytes(9).toString('hex');
+    const eph = generateEphemeral();
+    const timer = setTimeout(() => { relayHandshakes.delete(sid); conn.pending.delete(sid); reject(new Error('目标无响应')); }, 3000);
+    conn.pending.set(sid, { timer, reject: err => { clearTimeout(timer); relayHandshakes.delete(sid); reject(err); } });
+    relayHandshakes.set(sid, {
+      conn, eph, targetId,
+      resolve: link => { clearTimeout(timer); conn.pending.delete(sid); relayHandshakes.delete(sid); resolve(link); },
+      reject: err => { clearTimeout(timer); conn.pending.delete(sid); relayHandshakes.delete(sid); reject(err); }
+    });
+    try { relaySendTo(conn, targetId, { t: 'eo', sid, pub: eph.spkiDer.toString('base64'), spub: identity.spkiB64 }, sid); }
+    catch (err) { clearTimeout(timer); relayHandshakes.delete(sid); conn.pending.delete(sid); reject(err); }
+  });
+}
+async function relayDial(target) {
+  const hubs = [];
+  const push = id => { if (id && !hubs.includes(id)) hubs.push(id); };
+  push(target.hub || target.selfHub);
+  for (const c of relayCandidates()) push(c.id);
+  if (!hubs.length) throw new Error('无可用路径（无中继节点）');
+  let lastErr = null;
+  for (const hubId of hubs) {
+    let conn;
+    try { conn = await ensureRelayConn(hubId); } catch (err) { lastErr = err; continue; }
+    try { return await relayHandshakeAsController(conn, target.id); }
+    catch (err) { lastErr = err; }
+  }
+  throw new Error('无可用路径（无中继节点可用：' + (lastErr ? lastErr.message : '目标不在线') + '）');
+}
+
+// ---------- wss 客户端（TOFU：设备 ID = 证书公钥指纹，握手后强校验） ----------
+function connectWss(host, port, urlPath, expectedId, timeoutMs = 5000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let sock = null;
+    let ws = null;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) { try { ws?.close(); } catch {} try { sock?.destroy(); } catch {} reject(err); }
+      else resolve(val);
+    };
+    const timer = setTimeout(() => finish(new Error('连接超时')), timeoutMs);
+    try {
+      sock = tls.connect({
+        host, port, servername: 'rf.local', rejectUnauthorized: false,
+        key: identity.privateKeyPem, cert: identity.certPem, timeout: timeoutMs
+      });
+    } catch (err) { finish(err); return; }
+    sock.on('error', err => finish(new Error(err.code === 'ECONNREFUSED' ? '连接被拒绝' : (err.message || 'TLS 错误'))));
+    sock.on('timeout', () => finish(new Error('连接超时')));
+    sock.once('secureConnect', () => {
+      try {
+        const peerId = idFromCert(sock.getPeerCertificate(true));
+        if (!peerId) return finish(new Error('对端未提供证书'));
+        if (expectedId && peerId !== expectedId) return finish(new Error('对端身份指纹不匹配'));
+        ws = new WebSocket(`wss://${host}:${port}${urlPath}`, { createConnection: () => sock, handshakeTimeout: timeoutMs, perMessageDeflate: false });
+      } catch (err) { return finish(err); }
+      ws.once('open', () => finish(null, ws));
+      ws.once('error', err => finish(new Error(err.message || '连接失败')));
+      ws.on('error', () => {});
+    });
+  });
+}
+function httpsGetJson(host, port, urlPath, timeoutMs = 1800) {
+  return new Promise((resolve, reject) => {
+    const started = nowMs();
+    const req = https.request({
+      host, port, path: urlPath, method: 'GET', agent: false,
+      key: identity.privateKeyPem, cert: identity.certPem, rejectUnauthorized: false, servername: 'rf.local', timeout: timeoutMs
+    }, res => {
+      let data = '';
+      let peerId = null;
+      try { peerId = idFromCert(res.socket.getPeerCertificate(true)); } catch {}
+      res.setEncoding('utf8');
+      res.on('data', c => { data += c; if (data.length > 300000) req.destroy(new Error('响应过大')); });
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(data);
+          if (!peerId) return reject(new Error('对端证书无效'));
+          if (json.deviceId && peerId !== json.deviceId) return reject(new Error('对端身份不一致'));
+          resolve({ json, latency: nowMs() - started });
+        } catch (err) { reject(err); }
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('超时')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// ---------- 局域网发现 / 手动设备 / 目录 ----------
+const lanPeers = new Map();   // id → 最近一次 UDP 广播
+const manualPeers = new Map(); // "host:port" → peer
+const remoteDir = new Map();  // id → 经中继同步来的目录项
+const relayNodes = new Map(); // id → { id, addrs }
+const DISC_PORT = Number(process.env.RF_DISCOVERY_PORT || 17601);
+const LAN_TTL_MS = 7000;
+
+function beaconPayload() {
+  return JSON.stringify({
+    t: 'rf-beacon', id: cfg.deviceId, name: cfg.name, os: os.platform(), arch: os.arch(),
+    screen: state.sourceSize, port: cfg.port, state: state.mode, version: VERSION, proto: PROTO,
+    relay: !!cfg.relay, relayPort: cfg.port
+  });
+}
+function broadcastTargets() {
+  const list = new Set(['255.255.255.255']);
+  const ifs = os.networkInterfaces();
+  for (const key of Object.keys(ifs)) {
+    for (const ni of ifs[key] || []) {
+      if (ni.family !== 'IPv4' || ni.internal) continue;
+      const ip = ni.address.split('.').map(Number);
+      const mask = ni.netmask.split('.').map(Number);
+      if (ip.length !== 4 || mask.length !== 4) continue;
+      list.add(ip.map((v, i) => ((v & mask[i]) | (~mask[i] & 255)) & 255).join('.'));
+    }
+  }
+  return [...list];
+}
+let udp = null;
+try {
+  udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  udp.on('error', err => log('UDP 错误（局域网发现不可用，可用手动添加或中继）:', err.message));
+  udp.on('message', (buf, rinfo) => {
+    let msg = null;
+    try { msg = JSON.parse(buf.toString('utf8')); } catch { return; }
+    if (!msg || msg.t !== 'rf-beacon' || !msg.id || msg.id === cfg.deviceId) return;
+    const prev = lanPeers.get(msg.id);
+    lanPeers.set(msg.id, {
+      id: String(msg.id), name: String(msg.name || msg.id), os: String(msg.os || ''), arch: String(msg.arch || ''),
+      screen: msg.screen || { width: 0, height: 0 }, host: rinfo.address, port: Number(msg.port) || 17600,
+      state: msg.state || 'idle', version: msg.version || '', proto: Number(msg.proto) || 0, relay: !!msg.relay, relayPort: Number(msg.relayPort) || Number(msg.port) || 17600,
+      lastSeen: nowMs(), latency: prev?.latency || 0, monitors: prev?.monitors || 0
+    });
+    if (!prev) log(`发现设备: ${msg.name} (${rinfo.address}:${msg.port})${msg.relay ? ' [可中继]' : ''}`);
+  });
+  udp.bind(DISC_PORT, () => { try { udp.setBroadcast(true); } catch {} log(`局域网发现监听 UDP ${DISC_PORT}`); });
+} catch (err) { log('UDP 初始化失败:', err.message); udp = null; }
+function sendBeacon() {
+  if (!udp) return;
+  const data = Buffer.from(beaconPayload(), 'utf8');
+  for (const addr of broadcastTargets()) udp.send(data, DISC_PORT, addr, () => {});
+}
+function cleanupLan() {
+  const now = nowMs();
+  for (const [id, p] of lanPeers) {
+    if (now - p.lastSeen > LAN_TTL_MS * 4) { lanPeers.delete(id); continue; }
+    if (p.relay) relayNodes.set(id, { id, addrs: mergeAddrs(relayNodes.get(id)?.addrs, [{ host: p.host, port: p.relayPort, src: 'lan' }]) });
+  }
+}
+function lanAdvert() {
+  const now = nowMs();
+  const out = [];
+  for (const p of lanPeers.values()) {
+    if (now - p.lastSeen > 9000) continue;
+    out.push({
+      id: p.id, name: p.name, os: p.os, arch: p.arch, screen: p.screen, monitors: p.monitors || 0,
+      port: p.port, state: p.state, version: p.version, proto: p.proto || 0, relay: p.relay, relayPort: p.relayPort,
+      addrs: [{ host: p.host, port: p.port, src: 'lan' }]
+    });
+  }
+  return out;
+}
+async function refreshManualPeers() {
+  for (const entry of cfg.manualPeers) {
+    const key = `${entry.host}:${entry.port}`;
+    try {
+      const { json: info, latency } = await httpsGetJson(entry.host, entry.port, '/api/info', 1500);
+      if (!info || !info.deviceId || info.deviceId === cfg.deviceId) continue;
+      manualPeers.set(key, {
+        id: String(info.deviceId), name: String(info.name || entry.host), os: String(info.os || ''), arch: String(info.arch || ''),
+        screen: info.screen || { width: 0, height: 0 }, monitors: info.monitors?.length || 0, host: entry.host, port: entry.port,
+        state: info.state || 'idle', version: info.version || '', proto: Number(info.proto) || 0, relay: !!info.relay, relayPort: Number(info.relayPort) || entry.port,
+        hub: info.hub || '', online: true, latency, addrs: [{ host: entry.host, port: entry.port, src: 'manual' }], lastSeen: nowMs()
+      });
+      if (info.relay) relayNodes.set(String(info.deviceId), { id: String(info.deviceId), addrs: mergeAddrs(relayNodes.get(String(info.deviceId))?.addrs, [{ host: entry.host, port: Number(info.relayPort) || entry.port, src: 'manual' }]) });
+    } catch {
+      const old = manualPeers.get(key);
+      manualPeers.set(key, {
+        id: old?.id || `manual:${key}`, name: old?.name || entry.host, os: old?.os || '', arch: old?.arch || '',
+        screen: old?.screen || { width: 0, height: 0 }, host: entry.host, port: entry.port, state: 'offline',
+        version: old?.version || '', proto: old?.proto || 0, relay: !!old?.relay, relayPort: old?.relayPort || entry.port,
+        online: false, latency: 0, addrs: [{ host: entry.host, port: entry.port, src: 'manual' }]
+      });
+    }
+  }
+  scheduleRelayRefresh(200);
+}
+async function refreshLanProbing() {
+  for (const p of lanPeers.values()) {
+    if (nowMs() - p.lastSeen > LAN_TTL_MS) continue;
+    try {
+      const { json: info, latency } = await httpsGetJson(p.host, p.port, '/api/info', 1000);
+      if (info.deviceId !== p.id) continue;
+      p.latency = latency; p.state = info.state || p.state; p.name = String(info.name || p.name);
+      p.screen = info.screen || p.screen; p.monitors = info.monitors?.length || 0; p.version = info.version || p.version;
+      p.proto = Number(info.proto) || p.proto || 0;
+      if (info.relay) relayNodes.set(p.id, { id: p.id, addrs: mergeAddrs(relayNodes.get(p.id)?.addrs, [{ host: p.host, port: Number(info.relayPort) || p.port, src: 'lan' }]) });
+    } catch {
+      p.latency = 0;
+    }
+  }
+}
+function peerList() {
+  const now = nowMs();
+  const map = new Map();
+  const upsert = (id, patch, addrs, source) => {
+    const cur = map.get(id) || { id, addrs: [], sources: [] };
+    const next = { ...cur, ...patch, id };
+    if (!patch.hub && cur.hub) next.hub = cur.hub;
+    next.addrs = mergeAddrs(cur.addrs, addrs || []);
+    if (!cur.sources.includes(source)) next.sources = [...cur.sources, source];
+    map.set(id, next);
+  };
+  for (const e of remoteDir.values()) {
+    if (now - (e._seen || 0) > 15000) continue;
+    upsert(e.id, { ...e, _seen: undefined }, normalizeAddrs(e.addrs), 'relay-dir');
+  }
+  for (const p of lanPeers.values()) {
+    if (now - p.lastSeen > LAN_TTL_MS) continue;
+    upsert(p.id, {
+      name: p.name, os: p.os, arch: p.arch, screen: p.screen, monitors: p.monitors || 0, port: p.port, state: p.state,
+      version: p.version, proto: p.proto || 0, relay: p.relay, relayPort: p.relayPort, latency: p.latency || 0, online: true
+    }, [{ host: p.host, port: p.port, src: 'lan' }], 'lan');
+  }
+  for (const m of manualPeers.values()) {
+    upsert(m.id, {
+      name: m.name, os: m.os, arch: m.arch, screen: m.screen, monitors: m.monitors || 0, state: m.state,
+      version: m.version, proto: m.proto || 0, relay: m.relay, relayPort: m.relayPort, hub: m.hub || undefined, latency: m.latency || 0,
+      online: !!m.online, lastSeen: m.online ? (m.lastSeen || now) : 0
+    }, m.addrs || [{ host: m.host, port: m.port, src: 'manual' }], 'manual');
+  }
+  map.delete(cfg.deviceId);
+  const out = [];
+  for (const e of map.values()) {
+    const paths = {
+      lan: e.addrs.some(a => a.src === 'lan'),
+      manual: e.addrs.some(a => a.src === 'manual'),
+      relay: !!(e.hub && relayNodeAddrs(e.hub).length)
+    };
+    out.push({
+      id: e.id, name: e.name || e.id.slice(0, 8), os: e.os || '', arch: e.arch || '', screen: e.screen || { width: 0, height: 0 },
+      monitors: e.monitors || 0, state: e.online ? (e.state || 'idle') : 'offline', version: e.version || '', proto: Number(e.proto) || 0,
+      relay: !!e.relay, relayPort: e.relayPort || e.port || 17600, hub: e.hub || '',
+      online: !!e.online, latency: e.latency || 0, paths, addrs: e.addrs, source: e.sources.join('+'),
+      compatible: peerCompatible(e),
+      paired: isTrustedPeer(e.id),
+      group: isGroupMember(e.id)
+    });
+  }
+  out.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+  // 网内/已配对设备版本比自己新 → 立即触发更新检查，不用等 10 分钟定时轮询
+  try {
+    const myBuild = parseBuild(VERSION) || 0;
+    for (const p of out) {
+      if (!p.online) continue;
+      const b = parseBuild(p.version);
+      if (b && b > myBuild) { updater.nudge(`${p.name} ${p.version}`); break; }
+    }
+  } catch {}
+  return out;
+}
+
+// ---------- 控制端（本机操控别人） ----------
+const ctl = {
+  state: 'idle',  // idle | connecting | connected | queued | reconnecting
+  peer: null, link: null, claimed: false, viewOnly: false, lockMax: false, display: 0,
+  clipSync: cfg.clipAutoSync !== false, clipAuto: cfg.clipAutoSync !== false, clipPendingToast: null,
+  path: '', startedAt: 0, lastInputAt: 0, rtt: 0, stats: null, frames: 0, bytes: 0, queuePos: 0,
+  monitors: [], targetInfo: null, idleTimeoutMs: cfg.idleTimeoutMs, code: '', authTimer: null,
+  leaseTimer: null, reconnect: { active: false, timer: null, deadline: 0, attempts: 0 }, recovering: false
+};
+function ctlSnapshot() {
+  return {
+    state: ctl.state, claimed: ctl.claimed, viewOnly: ctl.viewOnly, lockMax: ctl.lockMax, display: ctl.display,
+    clipSync: ctl.clipSync, clipAuto: ctl.clipAuto, path: ctl.path, rtt: ctl.rtt, queuePos: ctl.queuePos, frames: ctl.frames,
+    peer: ctl.peer ? { id: ctl.peer.id, name: ctl.peer.name, os: ctl.peer.os, screen: ctl.peer.screen } : null
+  };
+}
+function emitSession(extra = {}) {
+  if (!ctl.peer && ctl.state === 'idle') return;
+  sendConsole({
+    type: 'session', status: ctl.state, claimed: ctl.claimed, viewOnly: ctl.viewOnly, lockMax: ctl.lockMax,
+    display: ctl.display, clipSync: ctl.clipSync, clipAuto: ctl.clipAuto, path: ctl.path, rtt: ctl.rtt, stats: ctl.stats,
+    queuePos: ctl.queuePos, monitors: ctl.monitors || [], idleTimeoutMs: ctl.idleTimeoutMs,
+    peer: ctl.peer ? { id: ctl.peer.id, name: ctl.peer.name, os: ctl.peer.os, screen: ctl.peer.screen } : null,
+    ...extra
+  });
+}
+function clearCtlAuthTimer() { if (ctl.authTimer) { clearTimeout(ctl.authTimer); ctl.authTimer = null; } }
+function startLease() {
+  clearInterval(ctl.leaseTimer);
+  ctl.leaseTimer = setInterval(() => {
+    if (state.mode === 'controlling' && ctl.peer) state.controlling.leaseUntil = nowMs() + LEASE_MS;
+  }, 2000);
+  ctl.leaseTimer.unref();
+}
+function clearLease() { if (ctl.leaseTimer) { clearInterval(ctl.leaseTimer); ctl.leaseTimer = null; } }
+function clearReconnect() {
+  ctl.reconnect.active = false;
+  if (ctl.reconnect.timer) { clearTimeout(ctl.reconnect.timer); ctl.reconnect.timer = null; }
+}
+function ctlSend(obj) { if (ctl.link && !ctl.link.closed) ctl.link.send(obj); }
+
+async function controllerConnect(peerId, opts = {}) {
+  if (state.mode === 'controlled') return toastConsole('本机正被远程控制，无法反向控制他人', true);
+  if (ctl.state !== 'idle') return toastConsole('本机已在控制中，请先退出当前会话', true);
+  const peer = peerList().find(p => p.id === peerId);
+  if (!peer) return toastConsole('设备不存在或已离线', true);
+  if (!peer.online) return toastConsole('目标设备当前离线', true);
+  ctl.peer = peer;
+  await beginController(peer, opts);
+}
+const STATE_TEXT = { idle: '空闲', controlled: '被控中', controlling: '操控中', offline: '离线' };
+
+async function beginController(peer, opts = {}) {
+  clearReconnect();
+  clearCtlAuthTimer();
+  ctl.peer = peer;
+  ctl.state = 'connecting'; ctl.claimed = false;
+  ctl.viewOnly = !!opts.viewOnly; ctl.lockMax = false; ctl.display = 0;
+  ctl.clipSync = cfg.clipAutoSync !== false; ctl.clipAuto = ctl.clipSync; ctl.clipPendingToast = null;
+  stopCtlClipWatcher();
+  ctl.path = ''; ctl.rtt = 0; ctl.stats = null; ctl.frames = 0; ctl.bytes = 0; ctl.queuePos = 0;
+  ctl.monitors = []; ctl.targetInfo = null; ctl.recovering = false;
+  ctl.lastInputAt = nowMs(); ctl.idleTimeoutMs = cfg.idleTimeoutMs;
+  ctl.code = opts.code ? String(opts.code).trim() : '';
+  state.mode = 'controlling';
+  state.controlling = { targetId: peer.id, targetName: peer.name, leaseUntil: nowMs() + LEASE_MS };
+  emitSession({ status: 'connecting' });
+  broadcastState();
+  let link;
+  try {
+    link = await openPeerLink(peer);
+  } catch (err) {
+    finishController('connect-failed', err.message || '无法连接到目标设备');
+    return;
+  }
+  if (ctl.state !== 'connecting' || ctl.peer?.id !== peer.id) { try { link.close(); } catch {} return; }
+  ctl.link = link; ctl.path = link.path;
+  link.onMessage = msg => onControllerMessage(msg);
+  link.onClose = () => onControllerLinkClose();
+  link.send({ type: 'auth', deviceId: cfg.deviceId, name: cfg.name, code: ctl.code });
+  ctl.authTimer = setTimeout(() => {
+    if (ctl.state === 'connecting' && ctl.link === link) {
+      try { link.close(); } catch {}
+      if (!ctl.reconnect.active) finishController('auth-timeout', '目标设备无响应（验证超时）');
+    }
+  }, 8000);
+}
+async function openPeerLink(peer) {
+  const errors = [];
+  // 1) 直连（LAN / 手动添加的地址）；RF_FORCE_RELAY 仅用于自动化测试模拟“NAT 后无直连”
+  const addrs = process.env.RF_FORCE_RELAY ? [] : (peer.addrs || []).filter(a => a && a.host && a.port);
+  for (const a of addrs) {
+    try {
+      const ws = await connectWss(a.host, a.port, '/peer', peer.id, 2500);
+      const link = makeDirectLink(ws, peer.id, a.src === 'lan' ? 'lan' : 'direct');
+      link.remoteIp = a.host;
+      return link;
+    } catch (err) { errors.push(`${a.host}:${a.port} ${err.message}`); }
+  }
+  // 2) 中继回退（自动选可达中继；任一节点可当控制端）
+  try {
+    const link = await relayDial(peer);
+    return link;
+  } catch (err) { errors.push(err.message); }
+  const anyRelay = relayCandidates().length > 0;
+  if (!addrs.length && !anyRelay) throw new Error('无可用路径（无中继节点）');
+  throw new Error('无法连接到目标设备：' + errors.slice(0, 2).join('；'));
+}
+function onControllerMessage(msg) {
+  switch (msg.type) {
+    case 'auth_ack': {
+      clearCtlAuthTimer();
+      if (!msg.ok) {
+        const needCode = !!msg.needCode || /连接码|验证失败/.test(msg.error || '');
+        finishController('denied', msg.error || '验证失败', { needCode });
+        return;
+      }
+      if (!cfg.trustedTargets.includes(ctl.peer.id)) {
+        cfg.trustedTargets.push(ctl.peer.id);
+        if (cfg.trustedTargets.length > 200) cfg.trustedTargets = cfg.trustedTargets.slice(-200);
+        saveConfig(cfg);
+      }
+      ctl.targetInfo = { name: msg.name, os: msg.os, screen: msg.screen, monitors: msg.monitors || [] };
+      ctl.monitors = msg.monitors || [];
+      ctl.idleTimeoutMs = Number(msg.idleTimeoutMs) || cfg.idleTimeoutMs;
+      if (msg.viewOnly) ctl.viewOnly = true;
+      sendConsole({ type: 'trusted', peerId: ctl.peer.id, deviceId: msg.deviceId });
+      ctlSend({ type: 'claim', viewOnly: ctl.viewOnly });
+      return;
+    }
+    case 'claim_ack': {
+      if (msg.released) return;
+      if (msg.ok) {
+        const wasRecovering = ctl.recovering || ctl.reconnect.active;
+        ctl.recovering = false;
+        clearReconnect();
+        ctl.claimed = true; ctl.state = 'connected'; ctl.startedAt = nowMs(); ctl.lastInputAt = nowMs();
+        ctl.viewOnly = !!msg.viewOnly || ctl.viewOnly; ctl.queuePos = 0;
+        if (Array.isArray(msg.monitors) && msg.monitors.length) ctl.monitors = msg.monitors;
+        if (Number(msg.idleTimeoutMs)) ctl.idleTimeoutMs = Number(msg.idleTimeoutMs);
+        const startLevel = wasRecovering ? 0 : 1; // 断线恢复：从低档重起再自动升
+        sendToControllerSubscribe({ level: startLevel, reset: true });
+        if (ctl.clipAuto) startCtlClipWatcher();   // 默认开启：双向剪贴板自动互通
+        startLease();
+        emitSession({ status: 'connected', recovered: wasRecovering });
+        toastConsole(wasRecovering ? '已重新连接并恢复画面' : '已取得控制权');
+        broadcastState();
+      } else if (msg.queued) {
+        clearReconnect();
+        ctl.recovering = false;
+        ctl.state = 'queued'; ctl.queuePos = Number(msg.position) || 1;
+        emitSession({ status: 'queued', queuePos: ctl.queuePos, current: msg.current || '' });
+        toastConsole(`目标正忙，排队中（第 ${ctl.queuePos} 位）`);
+        broadcastState();
+      } else {
+        finishController('denied', msg.reason || '无法接管该设备');
+      }
+      return;
+    }
+    case 'queue': {
+      ctl.queuePos = Number(msg.position) || 1;
+      if (ctl.state === 'queued') emitSession({ status: 'queued', queuePos: ctl.queuePos, current: msg.current || '' });
+      return;
+    }
+    case 'frame': {
+      ctl.frames++; ctl.bytes += msg.data ? Math.round(msg.data.length * 0.75) : 0;
+      ctl.stats = msg.stats || ctl.stats;
+      if (msg.viewOnly && !ctl.viewOnly) ctl.viewOnly = true;
+      sendConsole({
+        type: 'frame', seq: msg.seq, ts: msg.ts, width: msg.width, height: msg.height,
+        sourceWidth: msg.sourceWidth, sourceHeight: msg.sourceHeight, display: msg.display,
+        viewOnly: msg.viewOnly, stats: msg.stats, data: msg.data
+      });
+      return;
+    }
+    case 'input_ack': {
+      if (msg.t0) { const rtt = Math.max(0, nowMs() - msg.t0); ctl.rtt = ctl.rtt ? Math.round(ctl.rtt * 0.8 + rtt * 0.2) : rtt; }
+      if (msg.ok === false) {
+        if (msg.viewOnly) {
+          if (!ctl.viewOnly) { ctl.viewOnly = true; emitSession({ status: ctl.state }); toastConsole('对方已开启仅查看模式：只能看，不能操作', true); }
+        } else if (nowMs() - (onControllerMessage._errAt || 0) > 3000) {
+          onControllerMessage._errAt = nowMs();
+          toastConsole('被控端输入失败：' + (msg.message || '未知错误'), true);
+        }
+      }
+      return;
+    }
+    case 'view_only':
+      ctl.viewOnly = !!msg.viewOnly;
+      emitSession({ status: ctl.state });
+      toastConsole(msg.viewOnly ? '被控端已切换为仅查看模式：只能看，不能操作' : '被控端已允许键鼠操作');
+      return;
+    case 'ended':
+      finishController(msg.reason || 'ended', msg.message || reasonText(msg.reason));
+      return;
+    case 'clip': sendConsole({ type: 'clip', kind: msg.kind || 'text', text: msg.text, mime: msg.mime, data: msg.data, files: msg.files }); return;
+    case 'clip_ack':
+      if (msg.ok === false) {
+        ctl.clipPendingToast = null;
+        if (nowMs() - (onControllerMessage._clipErrAt || 0) > 2500) {
+          onControllerMessage._clipErrAt = nowMs();
+          toastConsole('剪贴板同步失败：' + (msg.error || '未知错误'), true);
+        }
+      } else if (ctl.clipPendingToast) {
+        const t = ctl.clipPendingToast; ctl.clipPendingToast = null;
+        if (nowMs() - t.at < 15000) toastConsole(t.text);
+      }
+      return;
+    case 'file_ack': case 'file_progress': case 'file_done': case 'file_error': case 'files': case 'file_data': case 'file_cancel':
+      sendConsole(msg); return;
+    case 'error':
+      toastConsole(msg.message || '目标返回错误', true);
+      return;
+  }
+}
+function onControllerLinkClose() {
+  if (ctl.state === 'idle') return;
+  if (ctl.reconnect.active) return; // 正在重连流程中
+  clearCtlAuthTimer();
+  if (ctl.link) { ctl.link.onMessage = null; ctl.link.onClose = null; }
+  ctl.link = null;
+  const wasClaimed = ctl.claimed;
+  ctl.claimed = false;
+  clearLease();
+  // 已配对设备：10 秒内自动重连（免码）
+  ctl.state = 'reconnecting';
+  ctl.reconnect.active = true;
+  ctl.reconnect.attempts = 0;
+  ctl.reconnect.deadline = nowMs() + 10000;
+  emitSession({ status: 'reconnecting', wasClaimed });
+  broadcastState();
+  const attempt = async () => {
+    if (!ctl.reconnect.active || !ctl.peer) return;
+    if (nowMs() > ctl.reconnect.deadline) {
+      clearReconnect();
+      finishController('lost', '与目标设备的连接已断开（10 秒内未能重连）');
+      return;
+    }
+    ctl.reconnect.attempts++;
+    const peer = peerList().find(p => p.id === ctl.peer.id) || ctl.peer;
+    if (peer.addrs?.length || peer.hub) ctl.peer = { ...ctl.peer, ...peer };
+    emitSession({ status: 'reconnecting', attempt: ctl.reconnect.attempts });
+    try {
+      const link = await openPeerLink(ctl.peer);
+      if (!ctl.reconnect.active) { try { link.close(); } catch {} return; }
+      ctl.link = link; ctl.path = link.path;
+      link.onMessage = msg => onControllerMessage(msg);
+      link.onClose = () => onControllerLinkClose();
+      ctl.state = 'connecting';
+      ctlSend({ type: 'auth', deviceId: cfg.deviceId, name: cfg.name, code: '' });
+      ctl.authTimer = setTimeout(() => {
+        if (ctl.state === 'connecting' && ctl.link === link) {
+          link.onClose = null;
+          try { link.close(); } catch {}
+          ctl.link = null;
+          if (ctl.reconnect.active) { ctl.state = 'reconnecting'; ctl.reconnect.timer = setTimeout(attempt, 800); }
+          else finishController('lost', '重连验证超时');
+        }
+      }, 5000);
+    } catch {
+      if (ctl.reconnect.active) { ctl.reconnect.timer = setTimeout(attempt, 900); }
+    }
+  };
+  ctl.reconnect.timer = setTimeout(attempt, 500);
+}
+function sendToControllerSubscribe(patch = {}) {
+  if (!ctl.link || ctl.link.closed) return;
+  const msg = {
+    type: 'subscribe', auto: !ctl.lockMax, lockMax: ctl.lockMax, display: ctl.display,
+    viewOnly: ctl.viewOnly, clipSync: ctl.clipSync
+  };
+  if (ctl.lockMax) msg.level = LEVELS.length - 1;
+  Object.assign(msg, patch);
+  if (msg.reset) { msg.lockMax = false; msg.auto = !ctl.lockMax; if (ctl.lockMax) msg.level = LEVELS.length - 1; }
+  ctl.link.send(msg);
+}
+function finishController(reason, message, opts = {}) {
+  clearCtlAuthTimer();
+  clearReconnect();
+  clearLease();
+  const link = ctl.link;
+  ctl.link = null;
+  ctl.claimed = false;
+  if (link) {
+    try { link.onMessage = null; link.onClose = null; link.close(); } catch {}
+  }
+  const wasActive = ctl.state !== 'idle' || !!ctl.peer;
+  const peer = ctl.peer;
+  ctl.state = 'idle'; ctl.peer = null; ctl.stats = null; ctl.queuePos = 0; ctl.recovering = false; ctl.monitors = [];
+  ctl.clipAuto = cfg.clipAutoSync !== false; ctl.clipSync = ctl.clipAuto; ctl.clipPendingToast = null;
+  stopCtlClipWatcher();
+  endControllingMode();
+  if (wasActive) {
+    sendConsole({ type: 'ended', reason, message: message || reasonText(reason), needCode: !!opts.needCode, peerId: peer?.id || '' });
+  }
+  broadcastState();
+  try { updater.noteIdle(); } catch {}
+}
+function controllerRelease(reason = 'released-by-user') {
+  if (ctl.state === 'idle' && !ctl.peer) return;
+  const link = ctl.link;
+  if (link && !link.closed) {
+    link.onClose = null; link.onMessage = null;
+    try { link.send({ type: 'release' }); } catch {}
+    setTimeout(() => { try { link.close(); } catch {} }, 60);
+  }
+  finishController(reason, reasonText(reason));
+}
+function controllerInput(event) {
+  if (ctl.state !== 'connected' || !ctl.claimed || !ctl.link) return;
+  if (ctl.viewOnly) return;
+  ctl.lastInputAt = nowMs();
+  ctl.link.send({ type: 'input', event: { ...event, t0: nowMs() } });
+}
+
+// ---------- 设备群（去中心化成员表）+ 共享盘（数据面只读共享） ----------
+const peerConns = new Set(); // 所有已建立的 PeerConn（用于撤销成员时即时断开）
+
+function groupLocal() {
+  pruneInvites(cfg.group);
+  return {
+    id: cfg.group.id, name: cfg.group.name, owner: cfg.group.owner, isOwner: cfg.group.owner === cfg.deviceId,
+    members: cfg.group.members.map(m => ({ id: m.id, name: m.name, os: m.os, role: m.role, at: m.at, self: m.id === cfg.deviceId })),
+    invites: (cfg.group.invites || []).map(i => ({ code: formatInviteCode(i.code), exp: i.exp }))
+  };
+}
+
+const fsSvc = createFsService({
+  cfg, saveConfig, peerList, openPeerLink, log,
+  isMember: id => fsAllowedPeer(id),
+  onPaired: id => {
+    if (!id || cfg.trustedTargets.includes(id)) return;
+    cfg.trustedTargets.push(id);
+    if (cfg.trustedTargets.length > 200) cfg.trustedTargets = cfg.trustedTargets.slice(-200);
+    saveConfig(cfg);
+    sendConsole({ type: 'trusted', peerId: id });
+    broadcastState();
+  },
+  onGroupSync: (group, fromId) => { try { handleGroupSnapshot(group, fromId); } catch (err) { log('群同步失败:', err.message); } },
+  auditFs: rec => { try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.appendFileSync(AUDIT_FILE, JSON.stringify(rec) + '\n'); } catch {} }
+});
+
+function evictRemovedPeers() {
+  for (const conn of [...peerConns]) {
+    if (!conn.authed && conn.groupAuthed && !isGroupMember(conn.remoteId)) {
+      try { conn.link.close(4003, 'removed from group'); } catch {}
+    }
+  }
+}
+
+function handleGroupSnapshot(group, fromId) {
+  if (!cfg.group.id || !group || group.id !== cfg.group.id) return;
+  if (fromId && !isGroupMember(fromId)) return;
+  const { changed, group: merged } = mergeGroup(cfg.group, group, cfg.deviceId);
+  if (!changed) return;
+  const wasMember = isGroupMember(cfg.deviceId);
+  cfg.group = sanitizeGroup({ ...merged, invites: cfg.group.invites });
+  saveConfig(cfg);
+  const stillMember = isGroupMember(cfg.deviceId);
+  evictRemovedPeers();
+  if (wasMember && !stillMember) log('本机已被移出设备群');
+  if (stillMember) setTimeout(() => syncGroupToMembers(fromId), 60);
+  broadcastState();
+}
+
+// 无中心广播：把成员表快照推给所有在线成员（离线成员下次连上时由 onGroupLink 补发）
+function syncGroupToMembers(skipId = '') {
+  if (!cfg.group.id) return;
+  const snap = groupSnapshot(cfg.group);
+  for (const m of cfg.group.members) {
+    if (m.id === cfg.deviceId || m.id === skipId) continue;
+    fsSvc.getLink(m.id)
+      .then(dl => { if (dl.alive && dl.link && !dl.link.closed) dl.link.send({ type: 'group_sync', group: snap }); })
+      .catch(() => {});
+  }
+}
+
+// 新设备凭邀请码入群（连接已由 TLS/中继 E2E 认证为 conn.remoteId）
+function handleGroupJoin(conn, msg) {
+  const reply = obj => { try { conn.send({ type: 'group_join_ack', ...obj }); } catch {} };
+  if (!cfg.group.id) return reply({ ok: false, error: '对方尚未创建设备群' });
+  pruneInvites(cfg.group);
+  const code = normalizeInviteCode(msg.code);
+  const inv = (cfg.group.invites || []).find(i => i.code === code && i.exp > nowMs());
+  if (!inv) return reply({ ok: false, error: '邀请码错误或已过期' });
+  const id = conn.remoteId;
+  if (!id || id === cfg.deviceId) return reply({ ok: false, error: '无效设备' });
+  const now = nowMs();
+  const name = String(msg.name || conn.remoteId.slice(0, 8)).slice(0, 60);
+  delete cfg.group.removed[id];
+  cfg.group.members = cfg.group.members.filter(m => m.id !== id);
+  cfg.group.members.push({ id, name, os: String(msg.os || '').slice(0, 20), role: inv.role === 'owner' ? 'owner' : 'member', at: now });
+  if (!cfg.group.members.some(m => m.id === cfg.deviceId)) {
+    cfg.group.members.push({ id: cfg.deviceId, name: cfg.name, os: os.platform(), role: 'owner', at: now });
+  }
+  saveConfig(cfg);
+  conn.groupAuthed = true;
+  conn.remoteName = name;
+  reply({ ok: true, groupId: cfg.group.id, name: cfg.group.name, owner: cfg.group.owner, group: groupSnapshot(cfg.group) });
+  log(`新设备加入设备群「${cfg.group.name}」: ${name}（${id.slice(0, 8)}）`);
+  fsSvc.closePeer(id);
+  syncGroupToMembers();
+  broadcastState();
+}
+
+function handleGroupMessage(conn, msg) {
+  if (msg.type === 'group_sync') {
+    if (cfg.group.id && msg.group && msg.group.id === cfg.group.id && isGroupMember(conn.remoteId)) handleGroupSnapshot(msg.group, conn.remoteId);
+    return true;
+  }
+  if (msg.type === 'group_remove') {
+    if (!cfg.group.id || !isGroupOwner(conn.remoteId)) return true;
+    const id = String(msg.memberId || '');
+    if (!id || id === cfg.deviceId) return true;
+    cfg.group.members = cfg.group.members.filter(m => m.id !== id);
+    cfg.group.removed[id] = nowMs();
+    saveConfig(cfg);
+    log(`设备 ${id.slice(0, 8)} 被群主移出设备群`);
+    evictRemovedPeers();
+    fsSvc.closePeer(id);
+    syncGroupToMembers(conn.remoteId);
+    broadcastState();
+    return true;
+  }
+  return false;
+}
+
+function parseAddr(raw) {
+  const s = String(raw || '').trim().replace(/^wss?:\/\//i, '').replace(/\/.*$/, '');
+  const m = /^([A-Za-z0-9_.\-]+)(?::(\d{1,5}))?$/.exec(s);
+  if (!m) return null;
+  const port = m[2] ? Number(m[2]) : 17600;
+  if (!(port >= 1 && port <= 65535)) return null;
+  return { host: m[1], port };
+}
+
+async function groupJoinByAddr(addrRaw, codeRaw) {
+  const code = normalizeInviteCode(codeRaw);
+  if (code.length !== 8) return { ok: false, error: '邀请码为 8 位字母数字' };
+  const addr = parseAddr(addrRaw);
+  if (!addr) return { ok: false, error: '地址格式应为 IP 或 IP:端口' };
+  let info;
+  try { ({ json: info } = await httpsGetJson(addr.host, addr.port, '/api/info', 3000)); }
+  catch (err) { return { ok: false, error: `无法连接 ${addr.host}:${addr.port}（${err.message || '超时'}）` }; }
+  if (!info || !info.deviceId) return { ok: false, error: '目标不是 Remote Fleet 节点' };
+  if (info.deviceId === cfg.deviceId) return { ok: false, error: '不能加入自己创建的设备群' };
+  let ws;
+  try { ws = await connectWss(addr.host, addr.port, '/peer', info.deviceId, 3500); }
+  catch (err) { return { ok: false, error: '连接被拒绝：' + (err.message || '无法建立通道') }; }
+  const link = makeDirectLink(ws, info.deviceId, 'direct');
+  link.remoteIp = addr.host;
+  const ack = await new Promise(resolve => {
+    const timer = setTimeout(() => resolve({ ok: false, error: '对方无响应（邀请确认超时）' }), 8000);
+    link.onMessage = m => { if (m.type === 'group_join_ack') { clearTimeout(timer); resolve(m); } };
+    link.onClose = () => { clearTimeout(timer); resolve({ ok: false, error: '连接已断开' }); };
+    link.send({ type: 'group_join', code, name: cfg.name, os: os.platform(), member: { id: cfg.deviceId, name: cfg.name } });
+  });
+  try { link.close(); } catch {}
+  if (!ack.ok) return { ok: false, error: ack.error || '加入失败' };
+  cfg.group = sanitizeGroup({ id: ack.groupId, name: ack.name, owner: ack.owner, members: ack.group?.members || [], removed: ack.group?.removed || {}, invites: [] });
+  if (!cfg.group.id) return { ok: false, error: '对方返回的设备群信息无效' };
+  if (!cfg.group.members.some(m => m.id === cfg.deviceId)) {
+    cfg.group.members.push({ id: cfg.deviceId, name: cfg.name, os: os.platform(), role: 'member', at: nowMs() });
+  }
+  if (!cfg.manualPeers.some(x => x.host === addr.host && Number(x.port) === addr.port)) cfg.manualPeers.push({ host: addr.host, port: addr.port });
+  saveConfig(cfg);
+  log(`已加入设备群「${cfg.group.name}」（成员 ${cfg.group.members.length} 台）`);
+  refreshManualPeers().catch(() => {});
+  scheduleRelayRefresh(100);
+  broadcastState();
+  return { ok: true, group: groupLocal() };
+}
+
+async function groupAction(body) {
+  const action = String(body.action || '');
+  if (action === 'create') {
+    if (cfg.group.id) return { ok: false, error: '本机已加入设备群（一个设备同一时间只属于一个群）' };
+    const name = String(body.name || '').trim().slice(0, 40) || `${cfg.name} 的设备群`;
+    cfg.group = { id: newGroupId(), name, owner: cfg.deviceId, members: [{ id: cfg.deviceId, name: cfg.name, os: os.platform(), role: 'owner', at: nowMs() }], removed: {}, invites: [] };
+    saveConfig(cfg);
+    log(`已创建设备群「${name}」（${cfg.group.id}）`);
+    broadcastState();
+    return { ok: true, group: groupLocal() };
+  }
+  if (action === 'invite') {
+    if (!cfg.group.id) return { ok: false, error: '请先创建设备群' };
+    const mins = Math.max(1, Math.min(1440, Number(body.minutes) || 30));
+    pruneInvites(cfg.group);
+    let code = '';
+    for (let i = 0; i < 20; i++) { code = genInviteCode(); if (!cfg.group.invites.some(x => x.code === code)) break; }
+    cfg.group.invites = [...cfg.group.invites.slice(-7), { code, exp: nowMs() + mins * 60000, role: body.role === 'owner' ? 'owner' : 'member' }];
+    saveConfig(cfg);
+    return { ok: true, code: formatInviteCode(code), exp: cfg.group.invites[cfg.group.invites.length - 1].exp, group: groupLocal() };
+  }
+  if (action === 'revoke-invite') {
+    if (!cfg.group.id) return { ok: false, error: '尚未加入设备群' };
+    if (body.code) { const c = normalizeInviteCode(body.code); cfg.group.invites = cfg.group.invites.filter(i => i.code !== c); }
+    else cfg.group.invites = [];
+    saveConfig(cfg);
+    return { ok: true, group: groupLocal() };
+  }
+  if (action === 'join') return await groupJoinByAddr(body.addr, body.code);
+  if (action === 'remove') {
+    if (!cfg.group.id) return { ok: false, error: '尚未加入设备群' };
+    if (cfg.group.owner !== cfg.deviceId) return { ok: false, error: '只有群主可以移除成员' };
+    const id = String(body.memberId || '');
+    if (!id || id === cfg.deviceId) return { ok: false, error: '不能移除自己' };
+    cfg.group.members = cfg.group.members.filter(m => m.id !== id);
+    cfg.group.removed[id] = nowMs();
+    saveConfig(cfg);
+    log(`已将设备 ${id.slice(0, 8)} 移出设备群`);
+    evictRemovedPeers();
+    fsSvc.closePeer(id);
+    syncGroupToMembers();   // 也发给被移除者：让它知道已被移出
+    broadcastState();
+    return { ok: true, group: groupLocal() };
+  }
+  if (action === 'leave') {
+    cfg.group = emptyGroup();
+    saveConfig(cfg);
+    evictRemovedPeers();
+    fsSvc.closeAll();
+    broadcastState();
+    return { ok: true, group: groupLocal() };
+  }
+  return { ok: false, error: '未知操作' };
+}
+
+// ---------- 共享管理（本机对外共享的目录 / 整盘） ----------
+function normAllow(allow) {
+  const arr = Array.isArray(allow) ? allow.map(String).filter(x => x === '*' || /^[0-9a-f]{32}$/.test(x)) : [];
+  return arr.length ? [...new Set(arr)].slice(0, 100) : ['*'];
+}
+function sharePathExists(p) { try { return fs.statSync(p).isDirectory(); } catch { return false; } }
+
+// 默认把本机所有固定磁盘加入只读共享（被用户取消勾选的记在 hiddenRoots，不再自动加回）
+let ensureSharesBusy = null;
+async function ensureAutoShares() {
+  if (cfg.fileShare === false) return;
+  if (ensureSharesBusy) { try { await ensureSharesBusy; } catch {} return; }
+  ensureSharesBusy = (async () => {
+    let disks = [];
+    try { disks = await listDisks(); } catch { disks = []; }
+    let changed = false;
+    for (const d of disks) {
+      const rootLc = String(d.root).toLowerCase();
+      if (cfg.hiddenRoots.some(r => String(r).toLowerCase() === rootLc)) continue;
+      if (cfg.shares.some(s => String(s.path).toLowerCase() === rootLc || s.id === d.id)) continue;
+      if (cfg.shares.length >= 64) break;
+      const sh = sanitizeShare({ id: d.id, kind: 'disk', name: d.name, path: d.root, mode: 'ro', allow: ['*'], exclude: [...SHARE_DEFAULT_EXCLUDES], enabled: true, addedAt: nowMs() });
+      if (sh) { cfg.shares.push(sh); changed = true; }
+    }
+    if (changed) { saveConfig(cfg); broadcastState(); }
+  })();
+  try { await ensureSharesBusy; } finally { ensureSharesBusy = null; }
+}
+
+async function sharesPublic() {
+  const disks = await listDisks();
+  return {
+    paused: !!cfg.sharesPaused,
+    fileShare: cfg.fileShare !== false,
+    shares: (cfg.shares || []).map(s => ({ ...s, exists: sharePathExists(s.path) })),
+    disks: disks.map(d => {
+      const sh = cfg.shares.find(s => s.id === d.id);
+      return { ...d, shared: !!sh, enabled: sh ? sh.enabled !== false : false };
+    })
+  };
+}
+async function applySharesAction(body) {
+  const action = String(body.action || '');
+  try {
+    if (action === 'add-dir') {
+      const raw = String(body.path || '').trim();
+      if (!raw) return { ok: false, error: '请输入要共享的目录' };
+      let real;
+      try { real = fs.realpathSync(raw); } catch { return { ok: false, error: '目录不存在：' + raw }; }
+      let st; try { st = fs.statSync(real); } catch { return { ok: false, error: '目录不可访问' }; }
+      if (!st.isDirectory()) return { ok: false, error: '不是目录' };
+      if (cfg.shares.some(s => path.resolve(s.path).toLowerCase() === real.toLowerCase())) return { ok: false, error: '该目录已在共享列表中' };
+      if (cfg.shares.length >= 64) return { ok: false, error: '共享数量已达上限（64）' };
+      const share = sanitizeShare({
+        id: 's' + crypto.randomBytes(4).toString('hex'), kind: 'dir', name: String(body.name || '').trim() || path.basename(real) || real,
+        path: real, mode: 'ro', allow: normAllow(body.allow), exclude: [], enabled: true, addedAt: nowMs()
+      });
+      cfg.shares.push(share);
+      saveConfig(cfg);
+      log(`新增共享目录: ${share.name} → ${real}`);
+      broadcastState();
+      return { ok: true, share, ...(await sharesPublic()) };
+    }
+    if (action === 'add-disk') {
+      const disks = await listDisks(true);
+      let root = String(body.root || '').trim();
+      let target = null;
+      if (root) target = disks.find(d => d.root.toLowerCase() === root.toLowerCase() || d.id === root || (d.letter && d.letter + ':' === root.toUpperCase()));
+      if (!target && body.id) target = disks.find(d => d.id === body.id);
+      if (!target) return { ok: false, error: '未找到该固定磁盘（只支持本机固定盘，U 盘/光驱/网络盘不提供整盘共享）' };
+      cfg.hiddenRoots = cfg.hiddenRoots.filter(r => String(r).toLowerCase() !== target.root.toLowerCase());
+      const exists = cfg.shares.find(s => s.id === target.id);
+      if (exists) {
+        if (exists.enabled === false) { exists.enabled = true; saveConfig(cfg); broadcastState(); return { ok: true, ...(await sharesPublic()) }; }
+        saveConfig(cfg);
+        return { ok: true, ...(await sharesPublic()) };
+      }
+      if (cfg.shares.length >= 64) return { ok: false, error: '共享数量已达上限（64）' };
+      const share = sanitizeShare({
+        id: diskShareIdFor(target.root), kind: 'disk', name: target.name, path: target.root, mode: 'ro',
+        allow: normAllow(body.allow), exclude: [...SHARE_DEFAULT_EXCLUDES], enabled: true, addedAt: nowMs()
+      });
+      if (cfg.shares.some(s => s.id === share.id)) { saveConfig(cfg); return { ok: true, ...(await sharesPublic()) }; }
+      cfg.shares.push(share);
+      saveConfig(cfg);
+      log(`新增整盘只读共享: ${share.name}（${share.path}）`);
+      broadcastState();
+      return { ok: true, share, ...(await sharesPublic()) };
+    }
+    if (action === 'remove') {
+      const id = String(body.id || '');
+      const idx = cfg.shares.findIndex(s => s.id === id);
+      if (idx < 0) return { ok: false, error: '共享不存在' };
+      const [removed] = cfg.shares.splice(idx, 1);
+      if (removed.kind === 'disk') {
+        const rootLc = String(removed.path).toLowerCase();
+        if (!cfg.hiddenRoots.some(r => String(r).toLowerCase() === rootLc)) cfg.hiddenRoots.push(removed.path);
+      }
+      saveConfig(cfg);
+      log(`已取消共享: ${removed.name}`);
+      broadcastState();
+      return { ok: true, ...(await sharesPublic()) };
+    }
+    if (action === 'update') {
+      const s = cfg.shares.find(x => x.id === String(body.id || ''));
+      if (!s) return { ok: false, error: '共享不存在' };
+      if (body.mode !== undefined && body.mode !== 'ro') return { ok: false, error: '当前版本仅支持只读共享' };
+      if (typeof body.name === 'string' && body.name.trim()) s.name = body.name.trim().slice(0, 80);
+      if (body.allow !== undefined) s.allow = normAllow(body.allow);
+      if (typeof body.enabled === 'boolean') s.enabled = body.enabled;
+      if (Array.isArray(body.exclude)) s.exclude = body.exclude.map(String).map(x => x.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean).slice(0, 100);
+      saveConfig(cfg);
+      broadcastState();
+      return { ok: true, ...(await sharesPublic()) };
+    }
+    if (action === 'pause') {
+      cfg.sharesPaused = !!body.paused;
+      saveConfig(cfg);
+      log(`共享总开关: ${cfg.sharesPaused ? '已暂停全部共享' : '已恢复共享'}`);
+      broadcastState();
+      return { ok: true, ...(await sharesPublic()) };
+    }
+    return { ok: false, error: '未知操作' };
+  } catch (err) {
+    return { ok: false, error: err.message || '操作失败' };
+  }
+}
+
+// ---------- 共享浏览（本机环回接口：/api/fs/*；跨机读取走 fsSvc 数据通道） ----------
+function ownSharesView() {
+  return (cfg.shares || []).map(s => ({ id: s.id, name: s.name, kind: s.kind || 'dir', mode: 'ro', path: s.path, allow: s.allow, enabled: s.enabled !== false }));
+}
+async function localShareList(shareId, rel, cursor) {
+  const s = cfg.shares.find(x => x.id === String(shareId || '') && x.enabled !== false);
+  if (!s) throw new Error('共享不存在或已停用');
+  const r = await listShareDir(s, rel, cursor);
+  return { share: s.id, name: s.name, path: normRel(rel), entries: r.entries, next: r.next, total: r.total };
+}
+
+function inlineMimeOf(name) {
+  const ext = path.extname(String(name || '')).toLowerCase();
+  const map = {
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp',
+    '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.avif': 'image/avif', '.apng': 'image/apng', '.jfif': 'image/jpeg',
+    '.mp4': 'video/mp4', '.webm': 'video/webm', '.ogv': 'video/ogg', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.mkv': 'video/x-matroska',
+    '.avi': 'video/x-msvideo', '.mpeg': 'video/mpeg', '.mpg': 'video/mpeg', '.3gp': 'video/3gpp', '.ts': 'video/mp2t',
+    '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.flac': 'audio/flac', '.ogg': 'audio/ogg',
+    '.oga': 'audio/ogg', '.opus': 'audio/ogg', '.weba': 'audio/webm', '.wma': 'audio/x-ms-wma',
+    '.pdf': 'application/pdf',
+    '.txt': 'text/plain; charset=utf-8', '.log': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.json': 'text/plain; charset=utf-8',
+    '.csv': 'text/plain; charset=utf-8', '.tsv': 'text/plain; charset=utf-8', '.xml': 'text/plain; charset=utf-8', '.ini': 'text/plain; charset=utf-8',
+    '.yml': 'text/plain; charset=utf-8', '.yaml': 'text/plain; charset=utf-8', '.js': 'text/plain; charset=utf-8', '.mjs': 'text/plain; charset=utf-8',
+    '.ts': 'text/plain; charset=utf-8', '.jsx': 'text/plain; charset=utf-8', '.tsx': 'text/plain; charset=utf-8', '.css': 'text/plain; charset=utf-8',
+    '.scss': 'text/plain; charset=utf-8', '.less': 'text/plain; charset=utf-8', '.html': 'text/plain; charset=utf-8', '.htm': 'text/plain; charset=utf-8',
+    '.vue': 'text/plain; charset=utf-8', '.py': 'text/plain; charset=utf-8', '.java': 'text/plain; charset=utf-8', '.c': 'text/plain; charset=utf-8',
+    '.h': 'text/plain; charset=utf-8', '.cpp': 'text/plain; charset=utf-8', '.hpp': 'text/plain; charset=utf-8', '.cs': 'text/plain; charset=utf-8',
+    '.go': 'text/plain; charset=utf-8', '.rs': 'text/plain; charset=utf-8', '.rb': 'text/plain; charset=utf-8', '.php': 'text/plain; charset=utf-8',
+    '.sh': 'text/plain; charset=utf-8', '.bat': 'text/plain; charset=utf-8', '.cmd': 'text/plain; charset=utf-8', '.ps1': 'text/plain; charset=utf-8',
+    '.sql': 'text/plain; charset=utf-8', '.toml': 'text/plain; charset=utf-8', '.conf': 'text/plain; charset=utf-8', '.cfg': 'text/plain; charset=utf-8',
+    '.properties': 'text/plain; charset=utf-8', '.srt': 'text/plain; charset=utf-8', '.ass': 'text/plain; charset=utf-8', '.lrc': 'text/plain; charset=utf-8',
+    '.kt': 'text/plain; charset=utf-8', '.swift': 'text/plain; charset=utf-8', '.dart': 'text/plain; charset=utf-8', '.lua': 'text/plain; charset=utf-8',
+    '.r': 'text/plain; charset=utf-8', '.tex': 'text/plain; charset=utf-8', '.diff': 'text/plain; charset=utf-8', '.patch': 'text/plain; charset=utf-8'
+  };
+  return map[ext] || 'application/octet-stream';
+}
+function asciiFallbackName(name) {
+  const s = String(name || 'download').replace(/[^\x20-\x7e]/g, '_').replace(/["\\\r\n]/g, '_').trim();
+  return s || 'download';
+}
+function fsErrStatus(msg) {
+  if (/未授权|无权|加入|设备群|暂停|排除|拒绝|配对|关闭文件共享|连接码|不在/.test(msg)) return 403;
+  if (/不存在|已停用/.test(msg)) return 404;
+  if (/非法|不是|路径越界|不能打开|超过/.test(msg)) return 400;
+  return 502;
+}
+function writeChunkTo(res, buf) {
+  return new Promise((resolve, reject) => {
+    if (res.destroyed) return reject(new Error('下载已取消'));
+    if (res.write(buf)) return resolve();
+    const onDrain = () => { cleanup(); resolve(); };
+    const onClose = () => { cleanup(); reject(new Error('下载已取消')); };
+    const cleanup = () => { res.off('drain', onDrain); res.off('close', onClose); };
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+  });
+}
+async function streamLocalHandle(fh, start, end, write) {
+  const CH = 256 * 1024;
+  let pos = start;
+  while (pos <= end) {
+    const len = Math.min(CH, end - pos + 1);
+    const buf = Buffer.allocUnsafe(len);
+    const { bytesRead } = await fh.read(buf, 0, len, pos);
+    if (!bytesRead) break;
+    pos += bytesRead;
+    if (!(await write(bytesRead === len ? buf : buf.subarray(0, bytesRead)))) break;
+    if (bytesRead < len) break;
+  }
+}
+
+async function handleFsRaw(req, res, url) {
+  const peer = String(url.searchParams.get('peer') || '');
+  const shareId = String(url.searchParams.get('share') || '');
+  const rel = String(url.searchParams.get('path') || '');
+  const inline = url.searchParams.get('inline') === '1';
+  let op = null;
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    if (!op) return;
+    if (op.local) { try { op.fh.close(); } catch {} }
+    else if (op.peer) { try { fsSvc.remoteClose(op.peer, op.fid); } catch {} }
+  };
+  res.on('close', cleanup);
+  try {
+    if (peer === cfg.deviceId) {
+      const s = cfg.shares.find(x => x.id === shareId && x.enabled !== false);
+      if (!s) { json(res, 404, { ok: false, error: '共享不存在或已停用' }); return; }
+      const opened = await openShareForRead(s, rel);
+      op = { local: true, fh: opened.fh, size: opened.size, name: opened.name, rel: normRel(rel) };
+    } else {
+      if (!peer) { json(res, 400, { ok: false, error: '缺少设备' }); return; }
+      const opened = await fsSvc.remoteOpen(peer, shareId, rel);
+      op = { local: false, peer, dl: opened.dl, fid: opened.fid, size: opened.size, name: opened.name, rel: normRel(rel) };
+    }
+    let start = 0, end = op.size - 1, status = 200;
+    const rm = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || ''));
+    if (rm && op.size > 0) {
+      if (rm[1] === '' && rm[2] !== '') start = Math.max(0, op.size - Number(rm[2]));
+      else { start = Number(rm[1]) || 0; if (rm[2] !== '') end = Math.min(op.size - 1, Number(rm[2])); }
+      if (start > end || start >= op.size) { res.writeHead(416, { 'Content-Range': `bytes */${op.size}` }); res.end(); cleanup(); return; }
+      status = 206;
+    }
+    const len = op.size === 0 ? 0 : end - start + 1;
+    const mime = inline ? inlineMimeOf(op.name) : 'application/octet-stream';
+    const headers = {
+      'Content-Type': mime,
+      'Content-Length': String(len),
+      'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${asciiFallbackName(op.name)}"; filename*=UTF-8''${encodeURIComponent(op.name)}`,
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      // PDF 要交给浏览器内置阅读器渲染，加 sandbox 会把它拦掉；其余内联类型一律禁脚本
+      'Content-Security-Policy': mime === 'application/pdf' ? "default-src 'none'; style-src 'unsafe-inline'" : "default-src 'none'; sandbox",
+      'X-Rf-Path': op.local ? 'local' : (op.dl.link.path || '')
+    };
+    if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${op.size}`;
+    res.writeHead(status, headers);
+    const write = async buf => { try { await writeChunkTo(res, buf); return true; } catch { return false; } };
+    if (len > 0) {
+      if (op.local) await streamLocalHandle(op.fh, start, end, write);
+      else await fsSvc.streamOpen(op, start, end, write);
+    }
+    if (!res.destroyed) res.end();
+    cleanup();
+  } catch (err) {
+    cleanup();
+    const msg = err.message || '读取失败';
+    if (!res.headersSent) json(res, fsErrStatus(msg), { ok: false, error: msg });
+    else { try { res.destroy(); } catch {} }
+  }
+}
+
+// ---------- 控制台 REST / WS（仅 loopback） ----------
+function json(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+function isLoopback(req) {
+  const a = req.socket.remoteAddress || '';
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+}
+function readBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    let body = '', size = 0;
+    req.on('data', chunk => {
+      size += chunk.length;
+      if (size > limit) { reject(new Error('body too large')); req.destroy(); return; }
+      body += chunk;
+    });
+    req.on('end', () => { try { resolve(body ? JSON.parse(body) : {}); } catch { resolve({}); } });
+    req.on('error', reject);
+  });
+}
+function selfInfoPublic() {
+  return {
+    deviceId: cfg.deviceId, name: cfg.name, os: os.platform(), arch: os.arch(),
+    screen: state.sourceSize, monitors: state.monitors, port: cfg.port, consolePort: state.consolePort,
+    version: VERSION, proto: PROTO, state: state.mode, relay: !!cfg.relay, relayPort: cfg.port,
+    hub: state.primaryHubId || state.selfHubHint || '', fingerprint: identity.fingerprint.slice(0, 32),
+    controlled: state.control ? { name: state.control.name, deviceId: state.control.deviceId, since: state.control.startedAt, path: state.control.path, viewOnly: state.control.viewOnly } : null,
+    queue: state.queue.length, viewOnly: cfg.viewOnly, blockInbound: cfg.blockInbound
+  };
+}
+function selfInfo() {
+  const info = selfInfoPublic();
+  info.idleTimeoutMs = cfg.idleTimeoutMs; info.allowList = cfg.allowList; info.trustedControllers = cfg.trustedControllers.length;
+  info.tempCodes = cfg.tempCodes.map(t => ({ code: t.code, exp: t.exp }));
+  info.code = cfg.code;   info.controlling = state.mode === 'controlling' ? { targetId: state.controlling.targetId, targetName: state.controlling.targetName } : null;
+  info.guarded = guard.active && !!state.control;
+  info.sharesCount = (cfg.shares || []).filter(s => s.enabled !== false).length;
+  info.sharesPaused = !!cfg.sharesPaused;
+  info.fileShare = cfg.fileShare !== false;
+  info.update = updater.snapshot();
+  info.group = cfg.group.id ? { id: cfg.group.id, name: cfg.group.name, members: cfg.group.members.length, owner: cfg.group.owner === cfg.deviceId } : null;
+  return info;
+}
+function publicSettings() {
+  return {
+    relay: !!cfg.relay, blockInbound: !!cfg.blockInbound, viewOnly: !!cfg.viewOnly, idleTimeoutMs: cfg.idleTimeoutMs,
+    allowList: cfg.allowList, trustedCount: cfg.trustedControllers.length, publicAddr: cfg.publicAddr || '',
+    fileShare: cfg.fileShare !== false, clipAutoSync: cfg.clipAutoSync !== false,
+    autoUpdate: cfg.autoUpdate !== false, updateUrl: cfg.updateUrl || DEFAULT_UPDATE_URL
+  };
+}
+function applySettings(patch) {
+  if (typeof patch.relay === 'boolean' && patch.relay !== cfg.relay) {
+    cfg.relay = patch.relay;
+    if (!cfg.relay) { closeHubClients(); if (state.primaryHubId === cfg.deviceId) state.primaryHubId = ''; }
+    log(`中继能力: ${cfg.relay ? '已开启' : '已关闭'}`);
+  }
+  if (typeof patch.blockInbound === 'boolean') {
+    cfg.blockInbound = patch.blockInbound;
+    if (cfg.blockInbound && state.control) endControl('blocked-by-switch');
+  }
+  if (typeof patch.viewOnly === 'boolean') {
+    cfg.viewOnly = patch.viewOnly;
+    if (state.control) {
+      state.control.viewOnly = cfg.viewOnly || state.control.reqViewOnly;
+      applyRenderConfig({ viewOnly: state.control.viewOnly });
+      state.control.conn.send({ type: 'view_only', viewOnly: state.control.viewOnly });
+    }
+  }
+  if (patch.idleTimeoutMs !== undefined) {
+    const v = Number(patch.idleTimeoutMs);
+    if (Number.isFinite(v) && v >= 10000) cfg.idleTimeoutMs = Math.min(v, 24 * 3600 * 1000);
+  }
+  if (Array.isArray(patch.allowList)) cfg.allowList = patch.allowList.map(s => String(s).trim()).filter(Boolean).slice(0, 100);
+  if (typeof patch.publicAddr === 'string') cfg.publicAddr = patch.publicAddr.trim().slice(0, 120);
+  if (typeof patch.fileShare === 'boolean' && patch.fileShare !== cfg.fileShare) {
+    cfg.fileShare = patch.fileShare;
+    log(`文件共享: ${cfg.fileShare ? '已开启（已配对设备可只读浏览本机磁盘）' : '已关闭'}`);
+  }
+  if (typeof patch.clipAutoSync === 'boolean' && patch.clipAutoSync !== cfg.clipAutoSync) {
+    cfg.clipAutoSync = patch.clipAutoSync;
+    log(`剪贴板互通: ${cfg.clipAutoSync ? '已开启（控制会话双向自动同步文字/图片/文件）' : '已关闭'}`);
+  }
+  if (typeof patch.autoUpdate === 'boolean' && patch.autoUpdate !== cfg.autoUpdate) {
+    cfg.autoUpdate = patch.autoUpdate;
+    log(`自动更新: ${cfg.autoUpdate ? '已开启（检测到新版自动安装并重启）' : '已关闭'}`);
+  }
+  saveConfig(cfg);
+  scheduleRelayRefresh(100);
+  broadcastState();
+  return { ok: true, settings: publicSettings() };
+}
+function rotateTempCode(minutes) {
+  const mins = Math.max(1, Math.min(1440, Number(minutes) || 10));
+  pruneTempCodes();
+  let code = '';
+  for (let i = 0; i < 50; i++) {
+    code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    if (code !== cfg.code && !cfg.tempCodes.some(t => t.code === code)) break;
+  }
+  cfg.tempCodes = [...cfg.tempCodes.slice(-4), { code, exp: nowMs() + mins * 60000 }];
+  saveConfig(cfg);
+  return codeInfo();
+}
+function revokeTempCodes() { cfg.tempCodes = []; saveConfig(cfg); return codeInfo(); }
+function rotateMainCode() {
+  let code = cfg.code;
+  for (let i = 0; i < 50 && code === cfg.code; i++) code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  cfg.code = code; saveConfig(cfg);
+  return codeInfo();
+}
+
+const consoleCmd = {
+  async connect(cmd) {
+    if (cmd.peerId) return controllerConnect(String(cmd.peerId), { code: cmd.code, viewOnly: !!cmd.viewOnly });
+    toastConsole('缺少设备 ID', true);
+  },
+  input(cmd) { controllerInput(cmd.event); },
+  subscribe(cmd) {
+    if (ctl.state !== 'connected' && ctl.state !== 'queued') return;
+    if (cmd.lockMax !== undefined) ctl.lockMax = !!cmd.lockMax;
+    if (cmd.display !== undefined) ctl.display = Math.max(0, Number(cmd.display) | 0);
+    if (cmd.clipSync !== undefined) ctl.clipSync = !!cmd.clipSync;
+    if (cmd.clipAuto !== undefined) {
+      ctl.clipAuto = !!cmd.clipAuto;
+      if (ctl.clipAuto) startCtlClipWatcher(); else stopCtlClipWatcher();
+    }
+    if (cmd.clipPersist) {
+      const on = !!(cmd.clipSync !== false && cmd.clipAuto !== false);
+      if (cfg.clipAutoSync !== on) { cfg.clipAutoSync = on; saveConfig(cfg); log(`剪贴板互通: ${on ? '已开启' : '已关闭'}`); }
+    }
+    if (ctl.claimed) sendToControllerSubscribe({});
+    emitSession({ status: ctl.state });
+  },
+  set_view_only(cmd) {
+    ctl.viewOnly = !!cmd.on;
+    if (ctl.claimed) {
+      if (ctl.viewOnly) releasePressedKeysSend();
+      sendToControllerSubscribe({});
+    }
+    emitSession({ status: ctl.state });
+  },
+  release() { controllerRelease('released-by-user'); },
+  clip_to(cmd) {
+    if (!ctl.claimed) return;
+    ctlSend({ type: 'clip_to', text: String(cmd.text || '') });
+  },
+  clip_push() { return pushLocalClipboardToTarget(true); },
+  file_upload_begin(cmd) {
+    if (!ctl.claimed) return toastConsole('尚未取得控制权', true);
+    const size = Number(cmd.size) || 0;
+    if (size > MAX_FILE) return toastConsole(`文件超过上限 ${Math.round(MAX_FILE / 1024 / 1024)}MB`, true);
+    const id = 'up-' + crypto.randomBytes(6).toString('hex');
+    ctlSend({ type: 'file_begin', id, name: String(cmd.name || 'file'), size });
+    sendConsole({ type: 'upload_started', id, name: cmd.name, size });
+  },
+  file_chunk(cmd) {
+    if (!ctl.claimed) return;
+    ctlSend({ type: 'file_chunk', id: cmd.id, data: cmd.data });
+  },
+  file_upload_end(cmd) {
+    if (!ctl.claimed) return;
+    ctlSend({ type: 'file_end', id: cmd.id });
+  },
+  file_list() {
+    if (!ctl.claimed) return;
+    ctlSend({ type: 'file_list' });
+  },
+  file_get(cmd) {
+    if (!ctl.claimed) return;
+    const id = 'dl-' + crypto.randomBytes(6).toString('hex');
+    ctlSend({ type: 'file_get', id, name: String(cmd.name || ''), dir: cmd.dir === 'received' ? 'received' : 'share' });
+    sendConsole({ type: 'download_started', id, name: cmd.name });
+  }
+};
+function releasePressedKeysSend() {
+  // 仅查看切换/退出时，通知被控端释放仍按下的键（被控端在断连时也会统一释放）
+  for (const code of ['ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight']) {
+    ctlSend({ type: 'input', event: { action: 'keyUp', code, t0: nowMs() } });
+  }
+}
+
+const consoleServer = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  try {
+    if (!isLoopback(req)) return json(res, 403, { ok: false, error: 'forbidden' });
+    const p = url.pathname;
+    if (req.method === 'GET' && STATIC.has(p)) {
+      const [file, type] = STATIC.get(p);
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+      res.end(fs.readFileSync(path.join(CONSOLE_DIR, file)));
+      return;
+    }
+    if (req.method === 'GET' && p === '/api/info') return json(res, 200, selfInfoPublic());
+    if (req.method === 'GET' && p === '/api/self') return json(res, 200, selfInfo());
+    if (req.method === 'GET' && p === '/api/peers') return json(res, 200, peerList());
+    if (req.method === 'GET' && p === '/api/settings') return json(res, 200, publicSettings());
+    if (req.method === 'GET' && p === '/api/update') return json(res, 200, { ok: true, ...updater.snapshot() });
+    if (req.method === 'POST' && p === '/api/update/check') {
+      const r = await updater.check(true);
+      return json(res, 200, { ok: !r.error, ...r });
+    }
+    if (req.method === 'POST' && p === '/api/update/apply') {
+      try {
+        const r = await updater.apply();
+        return json(res, 200, { ok: true, ...r });
+      } catch (err) {
+        return json(res, 409, { ok: false, error: err.message || String(err), ...updater.snapshot() });
+      }
+    }
+    if (req.method === 'GET' && p === '/api/audit') return json(res, 200, { ok: true, items: readAudit(Number(url.searchParams.get('limit')) || 50) });
+    if (req.method === 'GET' && p === '/api/code') return json(res, 200, codeInfo());
+    if (req.method === 'GET' && p === '/api/shares') { await ensureAutoShares(); return json(res, 200, { ok: true, ...(await sharesPublic()) }); }
+    if (req.method === 'POST' && p === '/api/shares') {
+      const body = await readBody(req);
+      return json(res, 200, await applySharesAction(body));
+    }
+    if (req.method === 'GET' && p === '/api/group') return json(res, 200, { ok: true, ...groupLocal() });
+    if (req.method === 'POST' && p === '/api/group') {
+      const body = await readBody(req);
+      return json(res, 200, await groupAction(body));
+    }
+    if (req.method === 'GET' && p === '/api/clipboard/status') return json(res, 200, { ok: true, mode: clipWatch.mode || '', ready: !!clipWatch.ready, ...clipStatus, suppressed: clipSuppressed() });
+    if (req.method === 'POST' && p === '/api/clipboard') {
+      let body;
+      try { body = await readBody(req, 40 * 1024 * 1024); }
+      catch { return json(res, 413, { ok: false, error: '剪贴板内容过大（上限：图片 8MB、文件合计 24MB）' }); }
+      const r = await applyLocalClipboard(body);
+      return json(res, r.ok ? 200 : 400, r);
+    }
+    if (req.method === 'GET' && p === '/api/fs/shares') {
+      const peer = String(url.searchParams.get('peer') || '');
+      if (!peer) return json(res, 400, { ok: false, error: '缺少设备 ID' });
+      if (peer === cfg.deviceId) return json(res, 200, { ok: true, shares: ownSharesView() });
+      const code = String(url.searchParams.get('code') || '').trim();
+      try {
+        const shares = await fsSvc.remoteShares(peer, url.searchParams.get('force') === '1' || !!code, code);
+        return json(res, 200, { ok: true, shares });
+      } catch (err) { return json(res, 200, { ok: false, error: err.message || '读取失败', needCode: !!err.needCode }); }
+    }
+    if (req.method === 'GET' && p === '/api/fs/list') {
+      const peer = String(url.searchParams.get('peer') || '');
+      const share = String(url.searchParams.get('share') || '');
+      const rel = String(url.searchParams.get('path') || '');
+      const cursor = String(url.searchParams.get('cursor') || '');
+      try {
+        const r = peer === cfg.deviceId ? await localShareList(share, rel, cursor) : await fsSvc.remoteList(peer, share, rel, cursor);
+        return json(res, 200, { ok: true, ...r });
+      } catch (err) { return json(res, 200, { ok: false, error: err.message || '读取失败' }); }
+    }
+    if (req.method === 'GET' && p === '/api/fs/raw') return await handleFsRaw(req, res, url);
+    if (req.method === 'POST' && p === '/api/settings') {
+      const body = await readBody(req);
+      const r = applySettings(body);
+      if (body.fileShare !== false) await ensureAutoShares();
+      return json(res, 200, r);
+    }
+    if (req.method === 'POST' && p === '/api/code') {
+      const body = await readBody(req);
+      if (body.action === 'temp') return json(res, 200, { ok: true, ...rotateTempCode(body.minutes) });
+      if (body.action === 'revoke-temp') return json(res, 200, { ok: true, ...revokeTempCodes() });
+      if (body.action === 'rotate') return json(res, 200, { ok: true, ...rotateMainCode() });
+      return json(res, 400, { ok: false, error: 'invalid action' });
+    }
+    if (req.method === 'POST' && p === '/api/control/kick') {
+      const r = localKick('kicked-by-local');
+      return json(res, r.ok ? 200 : 409, r);
+    }
+    if (req.method === 'POST' && p === '/api/mode') {
+      const body = await readBody(req);
+      if (body.mode === 'idle') { controllerRelease('released-by-user'); return json(res, 200, { ok: true }); }
+      return json(res, 200, { ok: true, state: state.mode });
+    }
+    if (req.method === 'POST' && p === '/api/manual') {
+      const body = await readBody(req);
+      const raw = String(body.addr || '').trim();
+      const m = /^([A-Za-z0-9_.\-]+)(?::(\d{1,5}))?$/.exec(raw);
+      if (!m) return json(res, 400, { ok: false, error: '格式应为 IP/域名 或 IP:端口' });
+      const host = m[1];
+      const port = m[2] ? Number(m[2]) : 17600;
+      if (!(port >= 1 && port <= 65535)) return json(res, 400, { ok: false, error: '端口无效' });
+      let info, latency;
+      try { ({ json: info, latency } = await httpsGetJson(host, port, '/api/info', 2500)); }
+      catch (err) { return json(res, 400, { ok: false, error: `无法连接 ${host}:${port}（${err.message || '超时'}）` }); }
+      if (!info || !info.deviceId) return json(res, 400, { ok: false, error: '目标不是 Remote Fleet 节点' });
+      if (info.deviceId === cfg.deviceId) return json(res, 400, { ok: false, error: '不能添加本机' });
+      if (!cfg.manualPeers.some(x => x.host === host && Number(x.port) === port)) {
+        cfg.manualPeers.push({ host, port });
+        saveConfig(cfg);
+      }
+      relayNodes.delete(info.deviceId);
+      await refreshManualPeers();
+      scheduleRelayRefresh(100);
+      return json(res, 200, {
+        ok: true,
+        peer: {
+          id: String(info.deviceId), name: String(info.name || host), os: String(info.os || ''),
+          screen: info.screen || { width: 0, height: 0 }, state: info.state || 'idle',
+          version: info.version || '', host, port, online: true, latency, relay: !!info.relay, addrs: [{ host, port, src: 'manual' }], paths: { lan: false, manual: true, relay: false }
+        }
+      });
+    }
+    if (req.method === 'POST' && p === '/api/manual/remove') {
+      const body = await readBody(req);
+      const raw = String(body.addr || '').trim();
+      const idx = cfg.manualPeers.findIndex(x => `${x.host}:${x.port}` === raw || x.host === raw);
+      if (idx >= 0) { cfg.manualPeers.splice(idx, 1); saveConfig(cfg); }
+      for (const [k, v] of manualPeers) if (`${v.host}:${v.port}` === raw || v.host === raw) manualPeers.delete(k);
+      return json(res, 200, { ok: true });
+    }
+    json(res, 404, { ok: false, error: 'not found' });
+  } catch (err) {
+    json(res, 500, { ok: false, error: err.message });
+  }
+});
+const STATIC = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/index.html', ['index.html', 'text/html; charset=utf-8']],
+  ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+  ['/app.js', ['app.js', 'application/javascript; charset=utf-8']],
+  ['/viewer.js', ['viewer.js', 'application/javascript; charset=utf-8']],
+  ['/office.js', ['office.js', 'application/javascript; charset=utf-8']]
+]);
+
+const consoleWss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024, perMessageDeflate: false });
+consoleServer.on('upgrade', (req, socket, head) => {
+  try {
+    const { pathname } = new URL(req.url, 'http://localhost');
+    if (pathname !== '/console' || !isLoopback(req)) { socket.destroy(); return; }
+    consoleWss.handleUpgrade(req, socket, head, ws => consoleWss.emit('connection', ws, req));
+  } catch { socket.destroy(); }
+});
+consoleWss.on('connection', ws => {
+  ws._alive = true;
+  ws.on('pong', () => { ws._alive = true; });
+  consoleClients.add(ws);
+  console.log('[fleet] console connected');
+  try {
+    ws.send(JSON.stringify({ type: 'init', self: selfInfo(), settings: publicSettings(), peers: peerList(), controller: ctlSnapshot() }));
+  } catch {}
+  ws.on('message', async raw => {
+    let msg; try { msg = JSON.parse(raw.toString('utf8')); } catch { return; }
+    if (!msg || msg.type !== 'cmd' || typeof msg.action !== 'string') return;
+    const fn = consoleCmd[msg.action];
+    if (!fn) return;
+    try { await fn(msg); } catch (err) { toastConsole('操作失败：' + err.message, true); }
+  });
+  ws.on('close', () => { consoleClients.delete(ws); });
+  ws.on('error', () => {});
+});
+
+// ---------- wss 服务（/peer 直连 + /relay 中继转发） ----------
+const httpsServer = https.createServer({
+  key: identity.privateKeyPem, cert: identity.certPem, requestCert: true, rejectUnauthorized: false, minVersion: 'TLSv1.2'
+}, (req, res) => {
+  const url = new URL(req.url, 'https://localhost');
+  if (req.method === 'GET' && url.pathname === '/api/info') return json(res, 200, selfInfoPublic());
+  json(res, 404, { ok: false, error: 'not found' });
+});
+const peerWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, perMessageDeflate: false });
+const relayWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, perMessageDeflate: false });
+httpsServer.on('upgrade', (req, socket, head) => {
+  try {
+    const { pathname } = new URL(req.url, 'https://localhost');
+    const nodeId = idFromCert(typeof socket.getPeerCertificate === 'function' ? socket.getPeerCertificate(true) : null);
+    if (!nodeId) { socket.destroy(); return; }
+    if (pathname === '/peer') peerWss.handleUpgrade(req, socket, head, ws => peerWss.emit('connection', ws, req));
+    else if (pathname === '/relay') relayWss.handleUpgrade(req, socket, head, ws => relayWss.emit('connection', ws, req));
+    else socket.destroy();
+  } catch { try { socket.destroy(); } catch {} }
+});
+peerWss.on('connection', (ws, req) => {
+  const nodeId = idFromCert(req.socket.getPeerCertificate(true));
+  if (!nodeId) { try { ws.close(4003, 'no identity'); } catch {} return; }
+  ws._alive = true;
+  ws.on('pong', () => { ws._alive = true; });
+  const remote = req.socket.remoteAddress || '';
+  const link = makeDirectLink(ws, nodeId, isLanAddr(remote) ? 'lan' : 'direct');
+  link.remoteIp = remote;
+  createPeerConn(link);
+});
+relayWss.on('connection', (ws, req) => {
+  const nodeId = idFromCert(req.socket.getPeerCertificate(true));
+  if (!nodeId) { try { ws.close(4003, 'no identity'); } catch {} return; }
+  ws._alive = true;
+  handleRelaySocket(ws, nodeId);
+});
+setInterval(() => {
+  for (const wss of [peerWss, relayWss, consoleWss]) {
+    for (const ws of wss.clients) {
+      if (!ws._alive) { try { ws.terminate(); } catch {} continue; }
+      ws._alive = false;
+      try { ws.ping(); } catch {}
+    }
+  }
+}, 15000).unref();
+
+// ---------- 状态广播 + 定时任务 ----------
+let broadcastTimer = null;
+function broadcastState() {
+  if (!consoleClients.size) return;
+  sendConsole({ type: 'state', self: selfInfo(), settings: publicSettings(), peers: peerList(), controller: ctlSnapshot(), codes: codeInfo() });
+}
+function startTimers() {
+  broadcastTimer = setInterval(broadcastState, 1500);
+  broadcastTimer.unref();
+  setInterval(sendBeacon, 2000).unref();
+  setInterval(cleanupLan, 3000).unref();
+  setInterval(refreshManualPeers, 5000).unref();
+  setInterval(refreshLanProbing, 6000).unref();
+  setInterval(sendDirAdvertAll, 2000).unref();
+  setInterval(() => {
+    // 被控端：控制端长时间无输入自动释放
+    if (state.control && nowMs() - state.control.lastInputAt > cfg.idleTimeoutMs) endControl('idle-timeout');
+    // 控制端兜底：无输入同样自动释放
+    if (ctl.state === 'connected' && nowMs() - ctl.lastInputAt > ctl.idleTimeoutMs) {
+      toastConsole('长时间无操作，已自动释放控制', false);
+      controllerRelease('idle-timeout');
+    }
+  }, 1000).unref();
+}
+
+// ---------- 启动 ----------
+function openBrowser(url) {
+  if (process.env.RF_NO_OPEN) return;
+  try {
+    if (process.platform === 'win32') spawn('cmd', ['/c', 'start', '', url], { windowsHide: true, stdio: 'ignore' }).unref();
+    else if (process.platform === 'darwin') spawn('open', [url], { stdio: 'ignore' }).unref();
+    else spawn('xdg-open', [url], { stdio: 'ignore' }).unref();
+  } catch {}
+}
+function listenHttps(port, attempt = 0) {
+  return new Promise((resolve, reject) => {
+    const onErr = err => {
+      httpsServer.removeListener('listening', onOk);
+      if (err.code === 'EADDRINUSE' && process.env.RF_UPDATED === '1' && attempt < 30) {
+        setTimeout(() => listenHttps(port, attempt + 1).then(resolve, reject), 300);
+      } else if (err.code === 'EADDRINUSE' && attempt < 30 && !process.env.RF_PORT) {
+        log(`端口 ${port} 被占用，尝试 ${port + 1}`);
+        listenHttps(port + 1, attempt + 1).then(resolve, reject);
+      } else reject(err);
+    };
+    const onOk = () => { httpsServer.removeListener('error', onErr); resolve(port); };
+    httpsServer.once('error', onErr);
+    httpsServer.once('listening', onOk);
+    httpsServer.listen(port, '0.0.0.0');
+  });
+}
+function listenConsole(port, attempt = 0) {
+  return new Promise((resolve, reject) => {
+    const onErr = err => {
+      consoleServer.removeListener('listening', onOk);
+      if (err.code === 'EADDRINUSE' && process.env.RF_UPDATED === '1' && attempt < 30) {
+        setTimeout(() => listenConsole(port, attempt + 1).then(resolve, reject), 300);
+      } else if (err.code === 'EADDRINUSE' && attempt < 30) { listenConsole(port + 1, attempt + 1).then(resolve, reject); }
+      else reject(err);
+    };
+    const onOk = () => { consoleServer.removeListener('error', onErr); resolve(port); };
+    consoleServer.once('error', onErr);
+    consoleServer.once('listening', onOk);
+    consoleServer.listen(port, '127.0.0.1');
+  });
+}
+
+await listMonitors();
+await refreshSourceSize();
+await refreshManualPeers();
+await ensureAutoShares();
+try {
+  const hp = await listenHttps(Number(process.env.RF_PORT) || cfg.port);
+  cfg.port = hp; saveConfig(cfg);
+  let cp = Number(process.env.RF_CONSOLE_PORT) || cfg.consolePort || hp + 1;
+  if (cp === hp) cp = hp + 1;
+  state.consolePort = await listenConsole(cp);
+  cfg.consolePort = state.consolePort; saveConfig(cfg);
+} catch (err) {
+  console.error('[fleet] 启动失败:', err.message);
+  process.exit(1);
+}
+startTimers();
+scheduleRelayRefresh(200);
+if (udp) sendBeacon();
+openBrowser(`http://127.0.0.1:${state.consolePort}`);
+log('');
+log(`  Remote Fleet 一体端 ${VERSION} (${process.platform}/${process.arch})`);
+log(`  本机: ${cfg.name}   设备 ID: ${cfg.deviceId}   连接码: ${cfg.code}`);
+log(`  控制台(仅本机): http://127.0.0.1:${state.consolePort}`);
+log(`  节点服务(wss): ${cfg.port}（/peer 直连, /relay 中继）  UDP 发现: ${DISC_PORT}`);
+log(`  中继能力: ${cfg.relay ? '已开启' : '未开启（可在控制台打开）'}   禁止接管: ${cfg.blockInbound ? '是' : '否'}   仅查看: ${cfg.viewOnly ? '是' : '否'}`);
+log(`  文件互读: ${cfg.fileShare !== false ? `开（已配对设备可只读浏览本机 ${(cfg.shares || []).filter(s => s.enabled !== false).length} 个磁盘/目录）` : '关'}`);
+if (process.platform === 'darwin') log('macOS 提示：首次需授权「屏幕录制」与「辅助功能」，改完请重启本程序');
+{
+  const up = updater.snapshot();
+  log(`自动更新: ${cfg.autoUpdate !== false ? '开' : '关'}（${process.env.RF_UPDATE_URL || cfg.updateUrl || DEFAULT_UPDATE_URL}）${up.from ? `，已从 ${up.from} 升级到 ${VERSION}` : ''}`);
+}
+log('状态: 空闲');
+updater.start();
+
+function shutdown() {
+  log('退出');
+  try { fsSvc.closeAll(); } catch {}
+  try { guard.stop(); } catch {}
+  try { stopClipWatcher(); } catch {}
+  try { clipHelper?.child?.kill(); } catch {}
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
