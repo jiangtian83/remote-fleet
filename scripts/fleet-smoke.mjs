@@ -137,7 +137,7 @@ try {
   ok('设备 ID 由公钥派生（32 位 hex）且互不相同',
     /^[0-9a-f]{32}$/.test(selfA.deviceId) && new Set([selfA.deviceId, selfB.deviceId, selfC.deviceId, selfD.deviceId]).size === 4,
     `${selfA.deviceId} / ${selfB.deviceId}`);
-  ok('版本为 peer-v11', selfA.version === 'peer-v11');
+  ok('版本为 peer-v12', selfA.version === 'peer-v12');
   ok('/api/info 不泄露连接码与信任信息',
     await (async () => {
       const info = await (await fetch(`http://127.0.0.1:${B.consolePort}/api/info`)).json();

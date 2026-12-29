@@ -32,7 +32,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v11';
+const VERSION = 'peer-v12';
 // 互通协议版本：同协议的新版本可以互相控制/读文件（旧版本不认新版本号会显示“需升级”，这是 v6→v7 的老问题）
 const PROTO = 1;
 const KNOWN_BRIDGE_MAX = 8; // 2..8 这些版本号之间协议互通，直接放行

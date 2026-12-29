@@ -78,6 +78,12 @@ function makeZip(files) { // files: [{name, data}]
 
 // ---------- 复制一份可更新程序目录（node_modules 用 junction 指向真实依赖） ----------
 const SRC = process.cwd();
+// 当前源码版本（不再硬编码，升级版本号时本测试无需同步修改）
+const BASE_VERSION = (() => {
+  const m = /const VERSION = '(peer-v\d+)';/.exec(fs.readFileSync(path.join(SRC, 'fleet', 'index.js'), 'utf8'));
+  if (!m) throw new Error('无法从 fleet/index.js 解析 VERSION');
+  return m[1];
+})();
 function listRel(dir, base = dir, skip) {
   const out = [];
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -108,8 +114,9 @@ function buildPackageZip(version, marker) {
   copyApp(stage);
   const idxPath = path.join(stage, 'fleet', 'index.js');
   let src = fs.readFileSync(idxPath, 'utf8');
-  if (!src.includes("const VERSION = 'peer-v11';")) throw new Error('source VERSION not peer-v11');
-  src = src.replace("const VERSION = 'peer-v11';", `const VERSION = '${version}';`);
+  const decl = `const VERSION = '${BASE_VERSION}';`;
+  if (!src.includes(decl)) throw new Error('source VERSION not ' + BASE_VERSION);
+  src = src.replace(decl, `const VERSION = '${version}';`);
   fs.writeFileSync(idxPath, src);
   fs.writeFileSync(path.join(stage, 'fleet', 'UPDATE-MARKER.txt'), marker);
   const rels = listRel(stage, stage, rel => rel === 'node_modules' || rel.startsWith('node_modules/'));
@@ -209,7 +216,7 @@ try {
   setRelease('peer-v99', 99, buildPackageZip('peer-v99', 'update-99'));
   startInstance('auto', 18960);
   const sA0 = await waitReady(18960);
-  ok('旧版本启动为 peer-v11', sA0.version === 'peer-v11', sA0.version);
+  ok(`旧版本启动为 ${BASE_VERSION}`, sA0.version === BASE_VERSION, sA0.version);
   const oldCode = sA0.code;
   let sA1 = null;
   try {
@@ -246,7 +253,7 @@ try {
   setRelease('peer-v98', 98, buildPackageZip('peer-v98', 'update-98'), true);
   startInstance('bad', 18970);
   const sB0 = await waitReady(18970);
-  ok('坏包实例启动为 peer-v11', sB0.version === 'peer-v11', sB0.version);
+  ok(`坏包实例启动为 ${BASE_VERSION}`, sB0.version === BASE_VERSION, sB0.version);
   try {
     const uB = await waitFor(async () => { const u = await updateOf(18970); return u && u.phase === 'error' ? u : null; }, 12000, 250, 'bad sha error');
     ok('SHA-256 不匹配被拒绝', /SHA-256|校验/.test(uB.error || ''), uB.error);
@@ -256,7 +263,7 @@ try {
   }
   await sleep(1200);
   const sB1 = await selfOf(18970);
-  ok('拒绝后旧版本继续运行未中断', sB1 && sB1.version === 'peer-v11');
+  ok('拒绝后旧版本继续运行未中断', sB1 && sB1.version === BASE_VERSION);
   ok('未写入更新文件', !fs.existsSync(path.join(ROOT, 'bad', 'fleet', 'UPDATE-MARKER.txt')));
   killInst('bad');
 
@@ -272,7 +279,7 @@ try {
   ok('手动检查发现新版且不自动安装', chk.ok && chk.phase === 'ready' && chk.available === true && chk.latest === 'peer-v97', `${chk.phase}/${chk.latest}`);
   await sleep(2200);
   const sC1 = await selfOf(18980);
-  ok('关闭自动更新时不会自行重启', sC1 && sC1.version === 'peer-v11', sC1?.version);
+  ok('关闭自动更新时不会自行重启', sC1 && sC1.version === BASE_VERSION, sC1?.version);
   const appr = await postJson(18980, '/api/update/apply', {});
   ok('手动「立即更新」接口返回成功', appr.status === 200 && appr.ok !== false, `status=${appr.status} ${appr.error || ''}`);
   try {
@@ -289,7 +296,7 @@ try {
   setRelease('peer-v96', 96, buildPackageZip('peer-v96', 'update-96'));
   startInstance('nudge', 18940, { RF_UPDATE_INITIAL_MS: '600000' });
   const sD0 = await waitReady(18940);
-  ok('nudge 实例启动为 peer-v11', sD0.version === 'peer-v11', sD0.version);
+  ok(`nudge 实例启动为 ${BASE_VERSION}`, sD0.version === BASE_VERSION, sD0.version);
   const sock = dgram.createSocket('udp4');
   const beacon = JSON.stringify({ t: 'rf-beacon', id: 'fake-newer-peer-0001', name: 'NewerPeer', os: 'win32', arch: 'x64', screen: { width: 1920, height: 1080 }, port: 18940, state: 'idle', version: 'peer-v96', proto: 1, relay: false, relayPort: 18940 });
   try {

@@ -11,6 +11,11 @@ const ROOT = path.resolve('.tmp-files-smoke');
 fs.rmSync(ROOT, { recursive: true, force: true });
 fs.mkdirSync(ROOT, { recursive: true });
 const VERBOSE = !!process.env.SMOKE_VERBOSE;
+const BASE_VERSION = (() => {
+  const m = /const VERSION = '(peer-v\d+)';/.exec(fs.readFileSync(path.resolve('fleet/index.js'), 'utf8'));
+  if (!m) throw new Error('无法从 fleet/index.js 解析 VERSION');
+  return m[1];
+})();
 const BASE = 18800;
 const DISC = 18890;
 const procs = new Map();
@@ -121,7 +126,7 @@ try {
   const B = spawnNode('B', BASE + 10);
   const C = spawnNode('C', BASE + 20);
   const sA = await waitReady(A); const sB = await waitReady(B); const sC = await waitReady(C);
-  ok('版本为 peer-v11', sA.version === 'peer-v11', sA.version);
+  ok(`版本为 ${BASE_VERSION}`, sA.version === BASE_VERSION, sA.version);
 
   // 等待互相发现
   const idsAll = [sA.deviceId, sB.deviceId, sC.deviceId];

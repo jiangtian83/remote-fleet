@@ -9,6 +9,11 @@ const ROOT = path.resolve('.tmp-share-smoke');
 fs.rmSync(ROOT, { recursive: true, force: true });
 fs.mkdirSync(ROOT, { recursive: true });
 const VERBOSE = !!process.env.SMOKE_VERBOSE;
+const BASE_VERSION = (() => {
+  const m = /const VERSION = '(peer-v\d+)';/.exec(fs.readFileSync(path.resolve('fleet/index.js'), 'utf8'));
+  if (!m) throw new Error('无法从 fleet/index.js 解析 VERSION');
+  return m[1];
+})();
 const BASE = 18700;
 const DISC = 18790;
 const procs = new Map();
@@ -96,7 +101,7 @@ try {
   const D = spawnNode('D', BASE + 30, { RF_FORCE_RELAY: '1' });
   const E = spawnNode('E', BASE + 40);
   const sA = await waitReady(A); const sB = await waitReady(B); const sC = await waitReady(C); const sD = await waitReady(D); const sE = await waitReady(E);
-  ok('版本为 peer-v11', sA.version === 'peer-v11', sA.version);
+  ok(`版本为 ${BASE_VERSION}`, sA.version === BASE_VERSION, sA.version);
 
   // C 开启中继
   let r = await postJson(C, '/api/settings', { relay: true });

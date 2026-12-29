@@ -1,0 +1,15 @@
+# Windows 批处理必须是 CRLF：cmd.exe 按 \r\n 切行，LF-only 会让行边界错位，
+# 把 "if" 的尾巴、参数、中文提示当成独立命令执行（'f' is not recognized ...）。
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# macOS / Linux 脚本保持 LF
+*.sh text eol=lf
+
+# 其余文本统一 LF，避免跨平台 diff 噪音
+*.js   text eol=lf
+*.mjs  text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css  text eol=lf
+*.md   text eol=lf

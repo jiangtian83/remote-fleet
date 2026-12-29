@@ -1,8 +1,8 @@
 {
   "name": "remote-fleet",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
-  "description": "Remote Fleet peer-v11: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, no session needed), one-code read-only disk sharing",
+  "description": "Remote Fleet peer-v12: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, no session needed), one-code read-only disk sharing",
   "type": "module",
   "scripts": {
     "server": "node server/index.js",
