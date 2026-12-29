@@ -346,3 +346,9 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
 .pv-vnote { font-size: 12px; line-height: 1.65; padding: 8px 12px; border-radius: 8px; background: #fff; border: 1px solid var(--border); color: #334155; }
 .pv-vnote.info { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
 .pv-vnote.warn { background: #fff7ed; border-color: #fdba74; color: #9a3412; }
+
+/* 设置抽屉「关于」 */
+.about-box { padding: 2px 16px 12px; border-bottom: 1px solid var(--border); font-size: 12px; line-height: 1.85; color: var(--muted); }
+.about-box b { color: var(--text); }
+.about-box a { color: var(--accent); text-decoration: none; }
+.about-box a:hover { text-decoration: underline; }

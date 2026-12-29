@@ -121,7 +121,7 @@ try {
   const B = spawnNode('B', BASE + 10);
   const C = spawnNode('C', BASE + 20);
   const sA = await waitReady(A); const sB = await waitReady(B); const sC = await waitReady(C);
-  ok('版本为 peer-v9', sA.version === 'peer-v9', sA.version);
+  ok('版本为 peer-v10', sA.version === 'peer-v10', sA.version);
 
   // 等待互相发现
   const idsAll = [sA.deviceId, sB.deviceId, sC.deviceId];

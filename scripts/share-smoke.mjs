@@ -96,7 +96,7 @@ try {
   const D = spawnNode('D', BASE + 30, { RF_FORCE_RELAY: '1' });
   const E = spawnNode('E', BASE + 40);
   const sA = await waitReady(A); const sB = await waitReady(B); const sC = await waitReady(C); const sD = await waitReady(D); const sE = await waitReady(E);
-  ok('版本为 peer-v9', sA.version === 'peer-v9', sA.version);
+  ok('版本为 peer-v10', sA.version === 'peer-v10', sA.version);
 
   // C 开启中继
   let r = await postJson(C, '/api/settings', { relay: true });

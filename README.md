@@ -33,7 +33,7 @@
 ### 2) 启动
 
 ```bash
-git clone https://github.com/<你的用户名>/remote-fleet.git
+git clone https://github.com/jiangtian83/remote-fleet.git
 cd remote-fleet
 
 # Windows：双击 start-fleet.bat

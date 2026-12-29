@@ -163,7 +163,7 @@ try {
   const B = spawnNode('B', BASE + 10);
   const sA = await waitReady(A);
   const sB = await waitReady(B);
-  ok('版本为 peer-v9', sA.version === 'peer-v9' && sB.version === 'peer-v9', `${sA.version}/${sB.version}`);
+  ok('版本为 peer-v10', sA.version === 'peer-v10' && sB.version === 'peer-v10', `${sA.version}/${sB.version}`);
   cA = await openConsole(A);
   const s = await connectVia(cA, sB.deviceId, { code: sB.code });
   ok('A 接管 B 成功', s.status === 'connected', `code=${sB.code}`);
