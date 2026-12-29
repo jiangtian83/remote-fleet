@@ -36,7 +36,7 @@ function spawnNode(name, port) {
   fs.mkdirSync(dir, { recursive: true });
   const child = spawn(process.execPath, ['fleet/index.js'], {
     cwd: process.cwd(),
-    env: { ...process.env, RF_NO_OPEN: '1', RF_NAME: name, RF_PORT: String(port), RF_CONSOLE_PORT: String(port + 1), RF_DISCOVERY_PORT: String(DISC), RF_CONFIG: path.join(dir, 'config.json') },
+    env: { ...process.env, RF_NO_OPEN: '1', RF_NAME: name, RF_PORT: String(port), RF_CONSOLE_PORT: String(port + 1), RF_DISCOVERY_PORT: String(DISC), RF_CONFIG: path.join(dir, 'config.json'), RF_CLIP_LINK_AUTO: '0' },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   child.stdout.on('data', d => { if (VERBOSE) process.stdout.write(`[${name}] ${d}`); });
@@ -163,7 +163,7 @@ try {
   const B = spawnNode('B', BASE + 10);
   const sA = await waitReady(A);
   const sB = await waitReady(B);
-  ok('版本为 peer-v10', sA.version === 'peer-v10' && sB.version === 'peer-v10', `${sA.version}/${sB.version}`);
+  ok('版本为 peer-v11', sA.version === 'peer-v11' && sB.version === 'peer-v11', `${sA.version}/${sB.version}`);
   cA = await openConsole(A);
   const s = await connectVia(cA, sB.deviceId, { code: sB.code });
   ok('A 接管 B 成功', s.status === 'connected', `code=${sB.code}`);
@@ -337,6 +337,63 @@ try {
   await releaseVia(cA, sB.deviceId);
   const stEnd = await getJson(A, '/api/clipboard/status');
   ok('释放会话后自动同步监听已停止', stEnd.mode === '', `mode=${stEnd.mode}`);
+
+  // ---------- 8. 跨机剪贴板直连（数据通道，不需要远程控制会话） ----------
+  // 注意：A / B 跑在同一台机器上，共用同一个系统剪贴板，因此用各实例的 lastApplied 状态判定「谁写入了什么」
+  try {
+    const txt = '直连推送-' + crypto.randomBytes(4).toString('hex');
+    await sysSetText(txt);
+    const push1 = await postJson(A, '/api/clip/push', { peer: sB.deviceId });
+    ok('无会话：A 把本机剪贴板直接推到 B（/api/clip/push）', push1.ok === true && push1.kind === 'text', JSON.stringify(push1.error || push1.kind));
+    const stB8 = await getJson(B, '/api/clipboard/status');
+    ok('B 的系统剪贴板被写入（lastApplied 文本一致）', stB8.lastApplied?.kind === 'text' && stB8.lastApplied.preview === txt.slice(0, 40), JSON.stringify(stB8.lastApplied || null));
+
+    const txt2 = '直连取回-' + crypto.randomBytes(4).toString('hex');
+    await sysSetText(txt2);
+    const pull1 = await postJson(A, '/api/clip/pull', { peer: sB.deviceId });
+    ok('无会话：A 取回 B 的剪贴板（/api/clip/pull）', pull1.ok === true && pull1.kind === 'text', JSON.stringify(pull1.error || pull1.kind));
+    const stA8 = await getJson(A, '/api/clipboard/status');
+    ok('A 的系统剪贴板被写入取回的内容', stA8.lastApplied?.kind === 'text' && stA8.lastApplied.preview === txt2.slice(0, 40), JSON.stringify(stA8.lastApplied || null));
+
+    if (isWin || isMac) {
+      const png = await sharp({ create: { width: 40, height: 30, channels: 3, background: { r: 200, g: 40, b: 40 } } }).png().toBuffer();
+      await sysSetImage(png);
+      const pushImg = await postJson(A, '/api/clip/push', { peer: sB.deviceId });
+      ok('无会话：图片也能直接推送', pushImg.ok === true && pushImg.kind === 'image', JSON.stringify(pushImg.error || pushImg.kind));
+      const stB9 = await getJson(B, '/api/clipboard/status');
+      ok('B 收到图片并写入系统剪贴板', stB9.lastApplied?.kind === 'image', JSON.stringify(stB9.lastApplied || null));
+      const dims = await sysGetImageDims();
+      ok('系统剪贴板确实是 40x30 图片', dims === '40x30', dims || '(空)');
+    }
+
+    // 接收方关闭开关 → 推送被拒绝
+    await postJson(B, '/api/settings', { clipLink: false });
+    const pushDenied = await postJson(A, '/api/clip/push', { peer: sB.deviceId });
+    ok('B 关闭「跨机剪贴板」后推送被拒绝并说明原因', pushDenied.ok === false && /关闭/.test(pushDenied.error || ''), pushDenied.error || '');
+    await postJson(B, '/api/settings', { clipLink: true });
+
+    // 自动互通：A 复制 → 自动进 B 剪贴板（不需要任何会话）
+    await postJson(A, '/api/settings', { clipLinkAuto: true });
+    await waitFor(async () => { const a = await getJson(A, '/api/clipboard/status'); return a.mode === 'link' && a.ready; }, 15000, 250, 'A link watcher');
+    const autoTxt = '自动直连-' + crypto.randomBytes(4).toString('hex');
+    await sysSetText(autoTxt);
+    const got = await waitFor(async () => {
+      const b = await getJson(B, '/api/clipboard/status');
+      return b.lastApplied?.preview === autoTxt.slice(0, 40) ? b.lastApplied : null;
+    }, 15000, 250, 'auto link push').catch(() => null);
+    ok('自动互通：本机复制后内容自动进入对方剪贴板（无会话）', !!got, got ? '' : 'B 未收到');
+
+    // 关闭自动后不再推送
+    await postJson(A, '/api/settings', { clipLinkAuto: false });
+    await waitFor(async () => { const a = await getJson(A, '/api/clipboard/status'); return a.mode === ''; }, 8000, 250, 'A link watcher stopped');
+    const beforeB = (await getJson(B, '/api/clipboard/status')).lastApplied?.preview || '';
+    await sysSetText('关闭自动后-' + crypto.randomBytes(4).toString('hex'));
+    await sleep(1800);
+    const afterB = (await getJson(B, '/api/clipboard/status')).lastApplied?.preview || '';
+    ok('关闭自动互通后复制不再推送', afterB === beforeB, `${beforeB} → ${afterB}`);
+  } catch (e) {
+    ok('跨机剪贴板直连用例', false, e.message);
+  }
 } catch (err) {
   fail++;
   failures.push('EXCEPTION: ' + err.message);

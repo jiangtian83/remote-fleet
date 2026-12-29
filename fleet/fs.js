@@ -147,14 +147,14 @@ export function createFsService(ctx) {
     failLink(dl, new Error('与设备的连接已断开'));
   }
 
-  async function getLink(peerId, code = '') {
+  async function getLink(peerId, code = '', opts = {}) {
     peerId = String(peerId || '');
     code = String(code || '').trim();
     const cur = links.get(peerId);
     if (cur) {
       if (cur.alive && cur.ready) { cur.lastUsed = Date.now(); return cur; }
       if (cur.connecting && !code) return cur.connecting;
-      if (cur.connecting) { try { await cur.connecting; } catch {} return getLink(peerId, code); }
+      if (cur.connecting) { try { await cur.connecting; } catch {} return getLink(peerId, code, opts); }
     }
     const dl = { peerId, link: null, ready: false, alive: false, connecting: null, pending: new Map(), seq: 0, lastUsed: Date.now(), authWaiter: null };
     dl.connecting = (async () => {
@@ -172,7 +172,7 @@ export function createFsService(ctx) {
         const ack = await new Promise((resolve, reject) => {
           const timer = setTimeout(() => reject(new Error('对方无响应（数据通道认证超时）')), 6000);
           dl.authWaiter = m => { clearTimeout(timer); dl.authWaiter = null; resolve(m); };
-          try { link.send({ type: 'auth', deviceId: cfg.deviceId, name: cfg.name, code, group: true }); }
+          try { link.send({ type: 'auth', deviceId: cfg.deviceId, name: cfg.name, code, group: true, clip: !!opts.clip }); }
           catch { clearTimeout(timer); reject(new Error('发送失败')); }
         });
         if (!ack.ok) {

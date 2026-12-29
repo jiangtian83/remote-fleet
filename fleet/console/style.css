@@ -352,3 +352,7 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
 .about-box b { color: var(--text); }
 .about-box a { color: var(--accent); text-decoration: none; }
 .about-box a:hover { text-decoration: underline; }
+
+/* 卡片第二行：跨机剪贴板（发 / 取） */
+.clip-actions { display: flex; gap: 8px; padding: 0 13px 12px; }
+.clip-actions button { flex: 1; padding: 6px 8px; font-size: 12px; }

@@ -139,6 +139,11 @@
         <label class="switch"><input type="checkbox" id="optViewOnly"><span>仅查看模式<small>只推画面，禁用键鼠注入</small></span></label>
         <label class="switch"><input type="checkbox" id="optRelay"><span>允许作为中继转发<small>只转发密文，不解码内容</small></span></label>
       </div>
+      <div class="side-section">跨机剪贴板（不用远程控制，直接同步到对方系统剪贴板）</div>
+      <div class="switch-list">
+        <label class="switch"><input type="checkbox" id="optClipLink"><span>允许已配对设备把内容写入本机剪贴板<small>关闭后对方无法写入本机剪贴板</small></span></label>
+        <label class="switch"><input type="checkbox" id="optClipLinkAuto"><span>本机复制的内容自动同步给已配对设备<small>复制后对方在任意输入框按 Ctrl+V / ⌘V 就能粘贴</small></span></label>
+      </div>
       <div class="field-row">
         <label>无输入自动释放</label>
         <input id="optIdle" type="number" min="1" max="1440" step="1" style="width:64px">

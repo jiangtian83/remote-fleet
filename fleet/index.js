@@ -32,7 +32,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v10';
+const VERSION = 'peer-v11';
 // 互通协议版本：同协议的新版本可以互相控制/读文件（旧版本不认新版本号会显示“需升级”，这是 v6→v7 的老问题）
 const PROTO = 1;
 const KNOWN_BRIDGE_MAX = 8; // 2..8 这些版本号之间协议互通，直接放行
@@ -94,6 +94,8 @@ function loadConfig() {
   cfg.sharesPaused = !!cfg.sharesPaused;
   cfg.fileShare = cfg.fileShare !== false;       // 默认：已配对设备可只读浏览本机磁盘
   cfg.clipAutoSync = cfg.clipAutoSync !== false; // 默认：控制会话里双向剪贴板自动互通（文字/图片/文件）
+  cfg.clipLink = process.env.RF_CLIP_LINK === '0' ? false : cfg.clipLink !== false;             // 默认：已配对设备可把内容写入本机剪贴板
+  cfg.clipLinkAuto = process.env.RF_CLIP_LINK_AUTO === '0' ? false : cfg.clipLinkAuto !== false; // 默认：本机复制的内容自动同步给已配对设备
   cfg.autoUpdate = cfg.autoUpdate !== false;     // 默认：检测到新版自动下载安装并重启
   cfg.updateUrl = typeof cfg.updateUrl === 'string' && cfg.updateUrl ? cfg.updateUrl : DEFAULT_UPDATE_URL;
   cfg.hiddenRoots = Array.isArray(cfg.hiddenRoots) ? cfg.hiddenRoots.map(String) : [];
@@ -1093,6 +1095,52 @@ function startCtlClipWatcher() {
   });
 }
 function stopCtlClipWatcher() { if (clipWatch.mode === 'ctl') stopClipWatch(); }
+
+// ---------- 跨机剪贴板直连（数据通道，不需要远程控制会话） ----------
+function clipLinkTargets() {
+  return peerList().filter(p => p.online && p.compatible !== false && p.id !== cfg.deviceId && (isGroupMember(p.id) || isTrustedPeer(p.id)));
+}
+async function clipLinkSend(peerId, msg, code = '') {
+  const dl = await fsSvc.getLink(peerId, code, { clip: true });
+  const r = await fsSvc.request(dl, msg, 20000);
+  if (r && r.error) { const e = new Error(r.error); e.needCode = /连接码/.test(r.error); throw e; }
+  return r;
+}
+function clipPayloadMsg(type, p) { return { type, kind: p.kind, text: p.text, mime: p.mime, data: p.data, files: p.files }; }
+async function clipLinkPush(peerId, preloaded, code = '') {
+  const p = preloaded || await readLocalClipboard();
+  if (p.kind === 'none') throw new Error('本机剪贴板为空（支持文字、图片、复制的文件）');
+  if (p.kind === 'toolarge') throw new Error(p.reason || '剪贴板内容过大');
+  await clipLinkSend(peerId, clipPayloadMsg('clip_put', p), code);
+  clipStatus.lastSent = clipSummary(p);
+  return { ok: true, kind: p.kind, summary: clipStatus.lastSent, what: clipWhatText(p) };
+}
+async function clipLinkPull(peerId, code = '') {
+  const r = await clipLinkSend(peerId, { type: 'clip_get' }, code);
+  const a = await applyLocalClipboard(r.payload || {});
+  if (!a.ok) throw new Error(a.error || '写入本机剪贴板失败');
+  return { ok: true, kind: a.kind, summary: a.summary };
+}
+let clipLinkToastAt = 0;
+async function clipLinkPushAll(p) {
+  const targets = clipLinkTargets();
+  if (!targets.length) return;
+  const res = await Promise.allSettled(targets.map(t => clipLinkSend(t.id, clipPayloadMsg('clip_put', p))));
+  const okNames = targets.filter((_, i) => res[i].status === 'fulfilled').map(t => t.name);
+  if (okNames.length && nowMs() - clipLinkToastAt > 4000) {
+    clipLinkToastAt = nowMs();
+    toastConsole(`已把${clipWhatText(p)}同步到 ${okNames.join('、')} 的剪贴板，去那边 Ctrl+V / ⌘V 粘贴`);
+  }
+}
+// 自动互通：本机剪贴板变化 → 推给所有已配对在线设备（远程控制会话期间让位给会话级互通）
+function syncClipLinkWatcher() {
+  const want = cfg.clipLinkAuto !== false && cfg.clipLink !== false;
+  if (!want) { if (clipWatch.mode === 'link') stopClipWatch(); return; }
+  if (clipWatch.mode) return;
+  startClipWatch('link', p => { clipLinkPushAll(p).catch(() => {}); });
+}
+setTimeout(() => { try { syncClipLinkWatcher(); } catch {} }, 4000);
+setInterval(() => { try { syncClipLinkWatcher(); } catch {} }, 20000).unref?.();
 let clipPushBusy = false;
 let clipPushAgain = false;
 function clipWhatText(p) {
@@ -1186,6 +1234,8 @@ function isGroupOwner(id) { return !!cfg.group.id && cfg.group.owner === id; }
 // 已配对 = 任一方输入过对方连接码完成配对（或被对方信任）；配对是双向的：双方磁盘默认只读互读
 function isTrustedPeer(id) { return !!id && (cfg.trustedControllers.includes(id) || cfg.trustedTargets.includes(id)); }
 function fsAllowedPeer(id) { return cfg.fileShare !== false && (isGroupMember(id) || isTrustedPeer(id)); }
+// 跨机剪贴板：只对已配对/设备群成员开放，与文件共享开关无关
+function clipLinkPeerAllowed(id) { return cfg.clipLink !== false && (isGroupMember(id) || isTrustedPeer(id)); }
 
 function addTrustedController(id, how = '远程控制') {
   if (!id || cfg.trustedControllers.includes(id)) return;
@@ -1224,6 +1274,7 @@ function handleAuth(conn, msg) {
   }
   if (wantFiles) {
     if (fsAllowedPeer(link.remoteId)) { grantGroupAuth(conn, msg); return; }
+    if (msg.clip && clipLinkPeerAllowed(link.remoteId)) { grantGroupAuth(conn, msg); return; }
     if (cfg.fileShare === false && (isGroupMember(link.remoteId) || isTrustedPeer(link.remoteId))) {
       link.send({ type: 'auth_ack', ok: false, error: '对方已关闭文件共享（只读）' });
       return;
@@ -1296,6 +1347,27 @@ function handleConnClose(conn) {
 function broadcastQueue() {
   state.queue.forEach((c, i) => { if (!c.closed) c.send({ type: 'queue', position: i + 1, current: state.control?.name || '' }); });
 }
+// 跨机剪贴板直连（数据通道）：clip_put 写入本机系统剪贴板 / clip_get 读出本机系统剪贴板
+function handleClipLinkMessage(conn, msg) {
+  if (msg.type !== 'clip_put' && msg.type !== 'clip_get') return false;
+  const reply = (ok, extra = {}) => { try { conn.send({ type: msg.type + '_res', req: msg.req, ok, ...extra }); } catch {} };
+  if (cfg.clipLink === false) { reply(false, { error: '对方已关闭「跨机剪贴板」' }); return true; }
+  if (!(isGroupMember(conn.remoteId) || isTrustedPeer(conn.remoteId))) { reply(false, { error: '尚未配对：请先在任意一端输入对方连接码完成配对' }); return true; }
+  if (msg.type === 'clip_put') {
+    applyLocalClipboard({ kind: msg.kind, text: msg.text, mime: msg.mime, data: msg.data, files: msg.files })
+      .then(r => reply(r.ok, { kind: r.kind, error: r.error }))
+      .catch(err => reply(false, { error: err.message || '写入剪贴板失败' }));
+  } else {
+    readLocalClipboard()
+      .then(p => {
+        if (p.kind === 'none') return reply(false, { error: '对方剪贴板为空' });
+        if (p.kind === 'toolarge') return reply(false, { error: p.reason || '内容过大' });
+        reply(true, { payload: p });
+      })
+      .catch(err => reply(false, { error: err.message || '读取剪贴板失败' }));
+  }
+  return true;
+}
 function handleConnMessage(conn, msg) {
   const link = conn.link;
   switch (msg.type) {
@@ -1307,6 +1379,7 @@ function handleConnMessage(conn, msg) {
   }
   if (!conn.authed && conn.groupAuthed) {
     if (fsSvc.handleServerMessage(conn, msg)) return;
+    if (handleClipLinkMessage(conn, msg)) return;
     if (handleGroupMessage(conn, msg)) return;
     link.send({ type: 'error', message: '不支持的操作' });
     return;
@@ -3011,6 +3084,7 @@ function publicSettings() {
     relay: !!cfg.relay, blockInbound: !!cfg.blockInbound, viewOnly: !!cfg.viewOnly, idleTimeoutMs: cfg.idleTimeoutMs,
     allowList: cfg.allowList, trustedCount: cfg.trustedControllers.length, publicAddr: cfg.publicAddr || '',
     fileShare: cfg.fileShare !== false, clipAutoSync: cfg.clipAutoSync !== false,
+    clipLink: cfg.clipLink !== false, clipLinkAuto: cfg.clipLinkAuto !== false,
     autoUpdate: cfg.autoUpdate !== false, updateUrl: cfg.updateUrl || DEFAULT_UPDATE_URL
   };
 }
@@ -3046,6 +3120,15 @@ function applySettings(patch) {
     cfg.clipAutoSync = patch.clipAutoSync;
     log(`剪贴板互通: ${cfg.clipAutoSync ? '已开启（控制会话双向自动同步文字/图片/文件）' : '已关闭'}`);
   }
+  if (typeof patch.clipLink === 'boolean' && patch.clipLink !== cfg.clipLink) {
+    cfg.clipLink = patch.clipLink;
+    log(`跨机剪贴板（接收）: ${cfg.clipLink ? '已开启（已配对设备可把内容写入本机剪贴板）' : '已关闭'}`);
+  }
+  if (typeof patch.clipLinkAuto === 'boolean' && patch.clipLinkAuto !== cfg.clipLinkAuto) {
+    cfg.clipLinkAuto = patch.clipLinkAuto;
+    log(`跨机剪贴板（自动同步）: ${cfg.clipLinkAuto ? '已开启（本机复制的内容自动送到已配对设备）' : '已关闭'}`);
+  }
+  syncClipLinkWatcher();
   if (typeof patch.autoUpdate === 'boolean' && patch.autoUpdate !== cfg.autoUpdate) {
     cfg.autoUpdate = patch.autoUpdate;
     log(`自动更新: ${cfg.autoUpdate ? '已开启（检测到新版自动安装并重启）' : '已关闭'}`);
@@ -3185,7 +3268,19 @@ const consoleServer = http.createServer(async (req, res) => {
       const body = await readBody(req);
       return json(res, 200, await groupAction(body));
     }
-    if (req.method === 'GET' && p === '/api/clipboard/status') return json(res, 200, { ok: true, mode: clipWatch.mode || '', ready: !!clipWatch.ready, ...clipStatus, suppressed: clipSuppressed() });
+    if (req.method === 'GET' && p === '/api/clipboard/status') return json(res, 200, { ok: true, mode: clipWatch.mode || '', ready: !!clipWatch.ready, ...clipStatus, suppressed: clipSuppressed(), link: { allow: cfg.clipLink !== false, auto: cfg.clipLinkAuto !== false } });
+    if (req.method === 'POST' && (p === '/api/clip/push' || p === '/api/clip/pull')) {
+      const body = await readBody(req);
+      const peer = String(body.peer || '');
+      if (!peer) return json(res, 400, { ok: false, error: '缺少设备 ID' });
+      const code = String(body.code || '').trim();
+      try {
+        const r = p === '/api/clip/push' ? await clipLinkPush(peer, null, code) : await clipLinkPull(peer, code);
+        return json(res, 200, r);
+      } catch (err) {
+        return json(res, 200, { ok: false, error: err.message || '操作失败', needCode: !!err.needCode });
+      }
+    }
     if (req.method === 'POST' && p === '/api/clipboard') {
       let body;
       try { body = await readBody(req, 40 * 1024 * 1024); }

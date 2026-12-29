@@ -7,6 +7,7 @@ const els = {
   copyCodeBtn: $('copyCodeBtn'), tempCodeRow: $('tempCodeRow'), tempBtn: $('tempBtn'), revokeTempBtn: $('revokeTempBtn'), rotateBtn: $('rotateBtn'),
   ctrlBanner: $('ctrlBanner'), ctrlBannerText: $('ctrlBannerText'), ctrlBannerSub: $('ctrlBannerSub'), kickBtn: $('kickBtn'), queueNote: $('queueNote'),
   optBlock: $('optBlock'), optViewOnly: $('optViewOnly'), optRelay: $('optRelay'), optIdle: $('optIdle'), saveIdleBtn: $('saveIdleBtn'),
+  optClipLink: $('optClipLink'), optClipLinkAuto: $('optClipLinkAuto'),
   optAutoUpdate: $('optAutoUpdate'), updCur: $('updCur'), updState: $('updState'), updCheckBtn: $('updCheckBtn'), updNote: $('updNote'),
   optAllow: $('optAllow'), saveAllowBtn: $('saveAllowBtn'), optPublic: $('optPublic'), savePublicBtn: $('savePublicBtn'),
   manualAddr: $('manualAddr'), manualBtn: $('manualBtn'), auditList: $('auditList'),
@@ -29,6 +30,7 @@ const els = {
   shareCrumb: $('shareCrumb'), shareStat: $('shareStat'), shareList: $('shareList')
 };
 let codePurpose = 'control';
+let codeClipDir = 'push';
 
 let sock = null;
 let self = null;
@@ -230,6 +232,8 @@ function renderSettings() {
     els.optBlock.checked = !!s.blockInbound;
     els.optViewOnly.checked = !!s.viewOnly;
     els.optRelay.checked = !!s.relay;
+    if (els.optClipLink) els.optClipLink.checked = s.clipLink !== false;
+    if (els.optClipLinkAuto) els.optClipLinkAuto.checked = s.clipLinkAuto !== false;
     els.optIdle.value = Math.max(1, Math.round((s.idleTimeoutMs || 600000) / 60000));
     els.optAllow.value = (s.allowList || []).join(', ');
     els.optPublic.value = s.publicAddr || '';
@@ -339,9 +343,22 @@ function renderPeers() {
     btnCtl.disabled = !usable;
     btnCtl.onclick = ev => { ev.stopPropagation(); requestControl(p); };
     actions.append(btnFiles, btnCtl);
+    const clipActions = document.createElement('div');
+    clipActions.className = 'clip-actions';
+    const btnClipPush = document.createElement('button');
+    btnClipPush.textContent = '发剪贴板';
+    btnClipPush.disabled = !usable;
+    btnClipPush.title = '把本机剪贴板（文字 / 图片 / 复制的文件）直接送到对方系统剪贴板，对方在任意输入框按 Ctrl+V / ⌘V 即可粘贴';
+    btnClipPush.onclick = ev => { ev.stopPropagation(); clipAction(p, 'push'); };
+    const btnClipPull = document.createElement('button');
+    btnClipPull.textContent = '取剪贴板';
+    btnClipPull.disabled = !usable;
+    btnClipPull.title = '把对方系统剪贴板里的内容取回本机，本机直接 Ctrl+V / ⌘V 粘贴';
+    btnClipPull.onclick = ev => { ev.stopPropagation(); clipAction(p, 'pull'); };
+    clipActions.append(btnClipPush, btnClipPull);
     preview.onclick = () => requestControl(p);
     name.onclick = () => requestControl(p);
-    card.append(preview, body, pathRow, actions);
+    card.append(preview, body, pathRow, actions, clipActions);
     els.grid.append(card);
   }
 }
@@ -360,11 +377,13 @@ function openCodeModal(peer, purpose = 'control') {
   codePurpose = purpose;
   pendingPeer = peer;
   els.codeTarget.textContent = peer.name;
-  els.codeModalTitle.textContent = purpose === 'files' ? '看对方文件' : '远程控制';
+  els.codeModalTitle.textContent = purpose === 'files' ? '看对方文件' : purpose === 'clip' ? '同步剪贴板' : '远程控制';
   els.codeModalDesc.textContent = purpose === 'files'
     ? '首次需要输入对方电脑上显示的 6 位连接码。输入一次后，双方磁盘自动只读互读，不用再设共享。'
-    : '首次连接需要目标电脑控制台上显示的 6 位连接码；配对成功后本机长期免码，同时双方磁盘可只读互读。';
-  els.codeOk.textContent = purpose === 'files' ? '读取' : '连接';
+    : purpose === 'clip'
+      ? '首次需要输入对方电脑上显示的 6 位连接码。配对一次后，双方剪贴板就能直接互通（文字 / 图片 / 复制的文件），不用进远程控制。'
+      : '首次连接需要目标电脑控制台上显示的 6 位连接码；配对成功后本机长期免码，同时双方磁盘可只读互读。';
+  els.codeOk.textContent = purpose === 'files' ? '读取' : purpose === 'clip' ? '配对' : '连接';
   els.codeInput.value = '';
   els.codeModal.classList.remove('hidden');
   setTimeout(() => els.codeInput.focus(), 30);
@@ -380,9 +399,25 @@ els.codeOk.onclick = () => {
   const purpose = codePurpose;
   closeCodeModal();
   if (purpose === 'files') pairAndOpenFiles(peer, code);
+  else if (purpose === 'clip') clipAction(peer, codeClipDir, code);
   else startConnect(peer, { code });
 };
 els.codeInput.addEventListener('keydown', ev => { if (ev.key === 'Enter') els.codeOk.click(); });
+
+// 跨机剪贴板直连：把本机剪贴板送到对方系统剪贴板 / 把对方的取回本机（不需要远程控制会话）
+async function clipAction(peer, dir, code = '') {
+  let r;
+  try { r = await postJson(dir === 'push' ? '/api/clip/push' : '/api/clip/pull', { peer: peer.id, code }); }
+  catch { return toast('请求失败，请稍后再试', true); }
+  if (r && r.ok) {
+    toast(dir === 'push'
+      ? `已把${r.what || '剪贴板内容'}送到「${peer.name}」的剪贴板，去那边按 Ctrl+V / ⌘V 粘贴`
+      : `已把「${peer.name}」的剪贴板取回本机，直接 Ctrl+V / ⌘V 粘贴`);
+    return;
+  }
+  if (r && r.needCode) { codeClipDir = dir; openCodeModal(peer, 'clip'); return; }
+  toast((r && r.error) || '操作失败', true);
+}
 
 function startConnect(peer, opts = {}) {
   showSessionLocal(peer, 'connecting');
@@ -1263,6 +1298,8 @@ window.addEventListener('keydown', ev => { if (ev.key === 'Escape' && !els.setti
 els.optBlock.onchange = () => saveSettings({ blockInbound: els.optBlock.checked });
 els.optViewOnly.onchange = () => saveSettings({ viewOnly: els.optViewOnly.checked });
 els.optRelay.onchange = () => saveSettings({ relay: els.optRelay.checked });
+if (els.optClipLink) els.optClipLink.onchange = () => saveSettings({ clipLink: els.optClipLink.checked });
+if (els.optClipLinkAuto) els.optClipLinkAuto.onchange = () => saveSettings({ clipLinkAuto: els.optClipLinkAuto.checked });
 els.optAutoUpdate.onchange = () => saveSettings({ autoUpdate: els.optAutoUpdate.checked });
 els.updCheckBtn.onclick = async () => {
   const u = updateInfo || {};
