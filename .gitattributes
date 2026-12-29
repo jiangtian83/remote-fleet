@@ -1,7 +1,9 @@
-# Windows 批处理必须是 CRLF：cmd.exe 按 \r\n 切行，LF-only 会让行边界错位，
-# 把 "if" 的尾巴、参数、中文提示当成独立命令执行（'f' is not recognized ...）。
-*.bat text eol=crlf
-*.cmd text eol=crlf
+# Windows 批处理必须保持 CRLF，且仓库里也要存 CRLF：
+# cmd.exe 按 \r\n 切行，LF-only 会让行边界错位，把 "if" 的尾巴、参数、中文提示
+# 当成独立命令执行（'f' is not recognized / '--no-audit' is not recognized）。
+# 用 -text 关闭规范化：GitHub「Download ZIP」直接取 blob，若仓库存 LF 就会再次复现。
+*.bat -text
+*.cmd -text
 
 # macOS / Linux 脚本保持 LF
 *.sh text eol=lf
