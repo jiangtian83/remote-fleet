@@ -222,6 +222,10 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
 .self-title strong { font-size: 16px; }
 .self-meta { color: var(--muted); font-size: 12px; word-break: break-all; }
 .self-strip .self-state { margin-top: 4px; }
+.self-state-line { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.self-state-line .self-state { margin-top: 0; flex: 1; min-width: 0; }
+.self-state-line button { flex: none; white-space: nowrap; }
+.manual-tip { padding: 2px 16px 10px; color: var(--muted); font-size: 11px; line-height: 1.6; }
 .self-strip .ctrl-banner { max-width: 420px; }
 .code-box { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding-left: 22px; border-left: 1px solid var(--border); }
 .code-box .code-label { margin-top: 0; }

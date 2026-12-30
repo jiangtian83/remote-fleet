@@ -30,7 +30,10 @@
         <div class="self-strip">
           <div class="self-main">
             <div class="self-title"><strong id="selfName">…</strong><span id="selfMeta" class="self-meta"></span></div>
-            <div class="self-state" id="selfState">空闲</div>
+            <div class="self-state-line">
+              <div class="self-state" id="selfState">空闲</div>
+              <button id="dropHubBtn" class="mini hidden" title="断开当前接入的中继，之后只保留局域网/直连设备">断开中继</button>
+            </div>
             <div id="ctrlBanner" class="ctrl-banner hidden">
               <div class="ctrl-banner-text" id="ctrlBannerText"></div>
               <div class="ctrl-banner-sub" id="ctrlBannerSub"></div>
@@ -171,6 +174,7 @@
         <button id="manualBtn" class="primary mini">添加</button>
       </div>
       <div id="manualList" class="manual-list"></div>
+      <div class="manual-tip">手动接入的中继/设备会列在上方；带「中继」标签的条目点「删除」即可取消中继，删掉后只保留局域网/直连设备。</div>
       <div class="side-section">软件更新（自动检测新版并升级）</div>
       <div class="upd-box">
         <div class="upd-line"><span>当前版本</span><b id="updCur">…</b><span id="updState" class="upd-state">—</span></div>
@@ -225,6 +229,6 @@
 
   <input type="file" id="fileInput" class="hidden">
   <div id="toast" class="toast hidden"></div>
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/app.js?v=peer-v23"></script>
 </body>
 </html>

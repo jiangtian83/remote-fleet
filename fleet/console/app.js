@@ -1,8 +1,9 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
+const UI_VERSION = 'peer-v23'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
-  verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'),
+  verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
   selfName: $('selfName'), selfMeta: $('selfMeta'), selfCode: $('selfCode'), selfState: $('selfState'),
   copyCodeBtn: $('copyCodeBtn'), tempCodeRow: $('tempCodeRow'), tempBtn: $('tempBtn'), revokeTempBtn: $('revokeTempBtn'), rotateBtn: $('rotateBtn'),
   ctrlBanner: $('ctrlBanner'), ctrlBannerText: $('ctrlBannerText'), ctrlBannerSub: $('ctrlBannerSub'), kickBtn: $('kickBtn'), queueNote: $('queueNote'),
@@ -138,6 +139,13 @@ function connectBackend() {
 function handleServerMessage(m) {
   if (m.type === 'close_tab') { retireTab(m.reason || 'replaced'); return; }
   if (m.type === 'refresh_tab') { try { window.focus(); } catch {} location.reload(); return; }
+  if (m.type === 'init' && m.self && m.self.version && m.self.version !== UI_VERSION) {
+    // 后端刚升级过：旧页面自动刷新成新版本界面（带防循环保护）
+    try {
+      const k = 'rf-ui-ver';
+      if (sessionStorage.getItem(k) !== m.self.version) { sessionStorage.setItem(k, m.self.version); location.reload(); return; }
+    } catch {}
+  }
   switch (m.type) {
     case 'init':
       self = m.self; settings = m.settings || {}; peers = m.peers || []; controller = m.controller || controller;
@@ -250,6 +258,7 @@ function renderSelf() {
   if (self.relay) parts.push('中继：开');
   if (self.hub && self.hub !== self.deviceId) parts.push('中继线路已接入' + (self.hubName ? '：' + self.hubName : ''));
   els.selfState.textContent = parts.join(' · ');
+  if (els.dropHubBtn) els.dropHubBtn.classList.toggle('hidden', !(self.hub && self.hub !== self.deviceId));
   els.selfState.className = 'self-state' + (self.state === 'idle' ? '' : ' ' + (self.state === 'controlled' ? 'busy' : 'ctrl'));
   els.stateDot.className = 'dot' + (self.state === 'controlled' ? ' busy' : self.state === 'controlling' ? ' ctrl' : ' on');
   els.stateText.textContent = self.state === 'controlled' ? '本机被控中' : self.state === 'controlling' ? '正在操控其他设备' : '空闲';
@@ -275,22 +284,24 @@ function renderSelf() {
 function renderManualPeers() {
   if (!els.manualList) return;
   const list = Array.isArray(self?.manualPeers) ? self.manualPeers : [];
-  if (!list.length) { els.manualList.innerHTML = ''; return; }
-  const sig = JSON.stringify(list.map(m => [m.host, m.port, m.name, m.online, m.isRelayHub]));
+  if (!list.length) { els.manualList.innerHTML = ''; renderManualPeers._sig = ''; return; }
+  const sig = JSON.stringify(list.map(m => [m.host, m.port, m.id, m.name, m.online, m.isRelayHub]));
   if (sig === renderManualPeers._sig) return;
   renderManualPeers._sig = sig;
   els.manualList.innerHTML = list.map(m => {
-    const addr = `${m.host}:${m.port}`;
+    const addr = m.host ? `${m.host}:${m.port}` : '';
+    const label = addr || '当前中继线路';
     const kind = m.isRelayHub ? '<span class="mtag relay">中继</span>' : '<span class="mtag">设备</span>';
     const st = m.online ? '' : '<span class="mtag off">离线</span>';
     const nm = m.name ? `<b>${escapeHtml(m.name)}</b>` : '';
-    return `<div class="m-item"><span class="m-info">${kind}${st}${nm}<span class="m-addr">${escapeHtml(addr)}</span></span><button class="mini" data-addr="${escapeHtml(addr)}">删除</button></div>`;
+    return `<div class="m-item"><span class="m-info">${kind}${st}${nm}<span class="m-addr">${escapeHtml(label)}</span></span><button class="mini" data-addr="${escapeHtml(addr)}" data-hub="${escapeHtml(m.isRelayHub ? (m.id || '') : '')}">删除</button></div>`;
   }).join('');
   els.manualList.querySelectorAll('button[data-addr]').forEach(btn => {
     btn.onclick = async () => {
       btn.disabled = true;
-      const r = await postJson('/api/manual/remove', { addr: btn.dataset.addr });
-      toast(r.ok ? '已删除 ' + btn.dataset.addr : '删除失败', !r.ok);
+      const payload = { addr: btn.dataset.addr || undefined, hubId: btn.dataset.hub || undefined };
+      const r = await postJson('/api/manual/remove', payload);
+      toast(r.ok ? '已删除' + (payload.addr ? ' ' + payload.addr : '中继') : (r.error || '删除失败'), !r.ok);
       if (r.ok) renderManualPeers._sig = '';
       try { const s = await (await fetch('/api/self')).json(); self = { ...self, ...s }; renderSelf(); } catch {}
     };
@@ -1363,6 +1374,18 @@ function openSettings() {
 }
 function closeSettings() { els.settingsPanel.classList.add('hidden'); }
 els.navSettings.onclick = openSettings;
+async function dropCurrentHub(btn) {
+  const hub = self?.hub;
+  if (!hub) return;
+  if (!confirm('断开当前中继？\n\n断开后只保留同一局域网或直连的设备；以后可在「设置 → 手动添加设备 / 中继」重新填写中继地址加入。')) return;
+  if (btn) btn.disabled = true;
+  const r = await postJson('/api/manual/remove', { hubId: hub });
+  if (btn) btn.disabled = false;
+  toast(r.ok ? '已断开中继' : (r.error || '断开失败'), !r.ok);
+  renderManualPeers._sig = '';
+  try { const s = await (await fetch('/api/self')).json(); self = { ...self, ...s }; renderSelf(); } catch {}
+}
+if (els.dropHubBtn) els.dropHubBtn.onclick = () => dropCurrentHub(els.dropHubBtn);
 els.navQuit.onclick = async () => {
   if (!confirm('确定停止本机 Remote Fleet 进程吗？\n\n停止后远程控制、剪贴板互通与文件互读都会断开；重新运行 start-fleet.bat / start-fleet.sh 可再次启动。')) return;
   els.navQuit.disabled = true;

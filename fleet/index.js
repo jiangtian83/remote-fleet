@@ -30,7 +30,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v21';
+const VERSION = 'peer-v23';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -93,6 +93,13 @@ const LEVELS = Object.freeze([
   { level: 2, name: '高清', width: 1600, fps: 15, jpeg: 72, chroma: '4:2:0' },
   { level: 3, name: '超清', width: 0, fps: 18, jpeg: 76, chroma: '4:2:0' }
 ]);
+const RELAY_MAX_LEVEL = 1; // 经云端中继时最高只到「标清」：手动锁「超清」会把几 Mbps 的中继出口打满，点击后画面要 1～2 秒才跟上
+// 有效档位：中继路径一律封顶（不管是自动、手动还是「锁定最高」），避免中继出口排队堆积
+function effectiveLevel(r = render) {
+  const lv = Math.max(0, Math.min(LEVELS.length - 1, Number(r.level) || 0));
+  return state.control?.path === 'relay' ? Math.min(lv, RELAY_MAX_LEVEL) : lv;
+}
+
 // 经云端中继时的画质档位：公网中继出口通常只有几 Mbps，比局域网直连再收一档，
 // 让单帧尽量控制在几十 KB 以内；再配合中继背压（relay_bp）把「中继→接收端」的排队压在一两帧以内，
 // 否则帧会在中继上越堆越多，点击后画面要好几秒才更新。
@@ -103,9 +110,10 @@ const RELAY_LEVELS = Object.freeze([
   { width: 1600, fps: 12, jpeg: 60, chroma: '4:2:0' }  // 超清（中继）
 ]);
 function renderProfile(r = render) {
-  const lvl = LEVELS[r.level] || LEVELS[0];
+  const lv = effectiveLevel(r);
+  const lvl = LEVELS[lv] || LEVELS[0];
   if (state.control?.path !== 'relay') return lvl;
-  return { ...lvl, ...RELAY_LEVELS[r.level] };
+  return { ...lvl, ...RELAY_LEVELS[lv] };
 }
 
 function log(...args) {
@@ -299,7 +307,7 @@ function prefetchNext(monitor, display) {
 function frameStats() {
   const prof = renderProfile();
   return {
-    level: render.level, name: prof.name, auto: render.auto, lockMax: render.lockMax,
+    level: effectiveLevel(), name: prof.name, auto: render.auto, lockMax: render.lockMax,
     fps: Math.round(Math.max(0.5, render.fpsScale) * prof.fps * 10) / 10,
     fpsReal: Math.round(capStats.fpsEma * 10) / 10,
     kbps: Math.round(capStats.kbpsEma), dropped: capStats.drops,
@@ -326,7 +334,7 @@ async function captureFrame(gen) {
     const preBuffered = linkBuffered(conn.link);
     // 经中继时：中继→接收端的出口队列一旦超过约一帧就停止抓新帧（中继 bp 已包含那段排队），
     // 等排队排空再抓最新画面，旧帧直接丢弃，避免点击后画面延迟累积到秒级。
-    const queueLimit = relayPath ? 48 * 1024 : 600 * 1024;
+    const queueLimit = relayPath ? 16 * 1024 : 600 * 1024;
     if (preBuffered > queueLimit) {
       capStats.drops++;
       capStats.fpsEma *= 0.85;
@@ -396,9 +404,10 @@ async function captureFrame(gen) {
   scheduleCapture(gen, nextDelay);
 }
 function maybeAdapt(now, m) {
-  if (!render.auto || render.lockMax) return;
-  const buffered = m.buffered !== undefined ? m.buffered : linkBuffered(state.control?.conn?.link);
   const relayPath = state.control?.path === 'relay';
+  // 经中继时即使「锁定最高档」也允许自适应降档：否则中继出口被帧堆满，点击后要 1～2 秒才看到画面
+  if ((!render.auto || render.lockMax) && !relayPath) return;
+  const buffered = m.buffered !== undefined ? m.buffered : linkBuffered(state.control?.conn?.link);
   const lvl = renderProfile();
   const targetFps = Math.max(1, lvl.fps * Math.max(0.5, render.fpsScale));
   if (now < capStats.cooldownUntil) return;
@@ -411,7 +420,7 @@ function maybeAdapt(now, m) {
   // （旧版用跨机时钟算 ackRtt，两台电脑时钟有偏差就会被误判为弱网，一路降档到 1fps 且恢复不了）
   const behind = capStats.frames >= 4 && capStats.fpsEma > 0 && capStats.fpsEma < targetFps * (relayPath ? 0.7 : 0.58);
   // 中继跨公网带宽有限：排队阈值低到约一帧，自动档最高只升到“标清”（用户手动锁定最高档除外）
-  const slow = buffered > (relayPath ? 40 * 1024 : 320 * 1024) || behind;
+  const slow = buffered > (relayPath ? 24 * 1024 : 320 * 1024) || behind;
   const good = buffered < (relayPath ? 8 * 1024 : 96 * 1024) && capStats.fpsEma >= targetFps * 0.78;
   if (process.env.RF_DEBUG_ADAPT) log(`adapt L${render.level} slow=${slow} good=${good} buf=${Math.round(buffered / 1024)}KB fps=${capStats.fpsEma.toFixed(1)}/${targetFps.toFixed(1)} enc=${Math.round(capStats.encodeMs)}ms cap=${Math.round(capStats.captureMs)}ms bytes=${Math.round(m.bytes / 1024)}KB relay=${relayPath}`);
   if (slow) {
@@ -428,7 +437,7 @@ function maybeAdapt(now, m) {
   if (!capStats.stableSince) { capStats.stableSince = now; return; }
   if (now - capStats.stableSince < (relayPath ? 6000 : 4000)) return;
   capStats.stableSince = now;
-  const maxLevel = relayPath ? Math.min(1, LEVELS.length - 1) : LEVELS.length - 1;
+  const maxLevel = relayPath ? Math.min(RELAY_MAX_LEVEL, LEVELS.length - 1) : LEVELS.length - 1;
   if (render.fpsScale < 1) {
     applyRenderConfig({ fpsScale: Math.min(1, +(render.fpsScale + 0.25).toFixed(2)) });
   } else if (render.level >= maxLevel && relayPath) {
@@ -465,7 +474,8 @@ function applyRenderConfig(msg) {
     if (msg.quality === 'thumb') lvl = 0;
     else if (msg.quality === 'full' && lvl === undefined) lvl = 3;
     if (lvl !== undefined && Number.isFinite(lvl)) next.level = Math.max(0, Math.min(LEVELS.length - 1, Math.round(lvl)));
-    if (next.lockMax) next.level = LEVELS.length - 1;
+    if (state.control?.path === 'relay' && next.level > RELAY_MAX_LEVEL) next.level = RELAY_MAX_LEVEL;
+    if (next.lockMax) next.level = state.control?.path === 'relay' ? Math.min(RELAY_MAX_LEVEL, LEVELS.length - 1) : LEVELS.length - 1;
     if (msg.display !== undefined) next.display = Math.max(0, Number(msg.display) | 0);
     if (msg.fpsScale !== undefined) next.fpsScale = Math.max(0.5, Math.min(1, Number(msg.fpsScale) || 1));
     if (msg.viewOnly !== undefined) next.viewOnly = !!msg.viewOnly;
@@ -1504,6 +1514,11 @@ function handleConnMessage(conn, msg) {
         active: true, level: msg.level, quality: msg.quality, lockMax: msg.lockMax, auto: msg.auto,
         display: msg.display, fpsScale: msg.fpsScale, reset: msg.reset === true, viewOnly: state.control.viewOnly
       });
+      // 回传「实际生效」的仅查看状态：如果被控端本机开了「仅查看模式」，控制端必须立刻知道
+      // 关不掉它（需要对方在本机设置里关闭），而不是以为已经关掉、却一直操作不了。
+      if (msg.viewOnly !== undefined) {
+        conn.send({ type: 'view_only', viewOnly: state.control.viewOnly, local: !!cfg.viewOnly, requested: state.control.reqViewOnly });
+      }
       return;
     }
     case 'input': {
@@ -1514,7 +1529,7 @@ function handleConnMessage(conn, msg) {
       const now = nowMs();
       state.control.lastInputAt = now;
       if (state.control.viewOnly || cfg.viewOnly) {
-        conn.send({ type: 'input_ack', ok: false, viewOnly: true, message: '仅查看模式：输入已禁用', t0 });
+        conn.send({ type: 'input_ack', ok: false, viewOnly: true, local: !!cfg.viewOnly, message: cfg.viewOnly ? '对方已在本机开启「仅查看模式」' : '仅查看模式：输入已禁用', t0 });
         return;
       }
       conn.send({ type: 'input_ack', ok: true, t0 });
@@ -2442,7 +2457,7 @@ function peerList() {
 // ---------- 控制端（本机操控别人） ----------
 const ctl = {
   state: 'idle',  // idle | connecting | connected | queued | reconnecting
-  peer: null, link: null, claimed: false, viewOnly: false, lockMax: false, display: 0,
+  peer: null, link: null, claimed: false, viewOnly: false, reqViewOnly: false, lockMax: false, display: 0,
   clipSync: cfg.clipAutoSync !== false, clipAuto: cfg.clipAutoSync !== false, clipPendingToast: null,
   path: '', startedAt: 0, lastInputAt: 0, rtt: 0, stats: null, frames: 0, bytes: 0, queuePos: 0,
   monitors: [], targetInfo: null, idleTimeoutMs: cfg.idleTimeoutMs, code: '', authTimer: null,
@@ -2496,7 +2511,7 @@ async function beginController(peer, opts = {}) {
   clearCtlAuthTimer();
   ctl.peer = peer;
   ctl.state = 'connecting'; ctl.claimed = false;
-  ctl.viewOnly = !!opts.viewOnly; ctl.lockMax = false; ctl.display = 0;
+  ctl.viewOnly = !!opts.viewOnly; ctl.reqViewOnly = ctl.viewOnly; ctl.lockMax = false; ctl.display = 0;
   ctl.clipSync = cfg.clipAutoSync !== false; ctl.clipAuto = ctl.clipSync; ctl.clipPendingToast = null;
   stopCtlClipWatcher();
   ctl.path = ''; ctl.rtt = 0; ctl.stats = null; ctl.frames = 0; ctl.bytes = 0; ctl.queuePos = 0;
@@ -2570,7 +2585,8 @@ function onControllerMessage(msg) {
       ctl.idleTimeoutMs = Number(msg.idleTimeoutMs) || cfg.idleTimeoutMs;
       if (msg.viewOnly) ctl.viewOnly = true;
       sendConsole({ type: 'trusted', peerId: ctl.peer.id, deviceId: msg.deviceId });
-      ctlSend({ type: 'claim', viewOnly: ctl.viewOnly });
+      // 发「我请求的」仅查看状态：被控端本机只读设置由它自己决定（claim_ack 会回实际生效值）
+      ctlSend({ type: 'claim', viewOnly: ctl.reqViewOnly });
       return;
     }
     case 'claim_ack': {
@@ -2580,7 +2596,7 @@ function onControllerMessage(msg) {
         ctl.recovering = false;
         clearReconnect();
         ctl.claimed = true; ctl.state = 'connected'; ctl.startedAt = nowMs(); ctl.lastInputAt = nowMs();
-        ctl.viewOnly = !!msg.viewOnly || ctl.viewOnly; ctl.queuePos = 0;
+        ctl.viewOnly = !!msg.viewOnly; ctl.queuePos = 0;
         if (Array.isArray(msg.monitors) && msg.monitors.length) ctl.monitors = msg.monitors;
         if (Number(msg.idleTimeoutMs)) ctl.idleTimeoutMs = Number(msg.idleTimeoutMs);
         const startLevel = (wasRecovering || ctl.path === 'relay') ? 0 : 1; // 断线恢复或中继：从低档重起再自动升
@@ -2610,7 +2626,7 @@ function onControllerMessage(msg) {
     case 'frame': {
       ctl.frames++; ctl.bytes += msg.data ? Math.round(msg.data.length * 0.75) : 0;
       ctl.stats = msg.stats || ctl.stats;
-      if (msg.viewOnly && !ctl.viewOnly) ctl.viewOnly = true;
+      if (msg.viewOnly && !ctl.viewOnly) { ctl.viewOnly = true; emitSession({ status: ctl.state }); }
       sendConsole({
         type: 'frame', seq: msg.seq, ts: msg.ts, width: msg.width, height: msg.height,
         sourceWidth: msg.sourceWidth, sourceHeight: msg.sourceHeight, display: msg.display,
@@ -2622,7 +2638,18 @@ function onControllerMessage(msg) {
       if (msg.t0) { const rtt = Math.max(0, nowMs() - msg.t0); ctl.rtt = ctl.rtt ? Math.round(ctl.rtt * 0.8 + rtt * 0.2) : rtt; }
       if (msg.ok === false) {
         if (msg.viewOnly) {
-          if (!ctl.viewOnly) { ctl.viewOnly = true; emitSession({ status: ctl.state }); toastConsole('对方已开启仅查看模式：只能看，不能操作', true); }
+          const was = ctl.viewOnly;
+          ctl.viewOnly = true;
+          if (!was) emitSession({ status: ctl.state });
+          if (msg.local) {
+            // 被控端本机开了「仅查看模式」：控制端的开关关不掉它，明确提示需要对方去关
+            if (!was || ctl.reqViewOnly === false) {
+              if (nowMs() - (ctl.viewOnlyHintAt || 0) > 5000) {
+                ctl.viewOnlyHintAt = nowMs();
+                toastConsole('对方电脑开启了「仅查看模式」（本机设置），需要对方在其设置里关闭后才能操作', true);
+              }
+            }
+          } else if (!was) toastConsole('对方已开启仅查看模式：只能看，不能操作', true);
         } else if (nowMs() - (onControllerMessage._errAt || 0) > 3000) {
           onControllerMessage._errAt = nowMs();
           toastConsole('被控端输入失败：' + (msg.message || '未知错误'), true);
@@ -2630,11 +2657,19 @@ function onControllerMessage(msg) {
       }
       return;
     }
-    case 'view_only':
-      ctl.viewOnly = !!msg.viewOnly;
-      emitSession({ status: ctl.state });
-      toastConsole(msg.viewOnly ? '被控端已切换为仅查看模式：只能看，不能操作' : '被控端已允许键鼠操作');
+    case 'view_only': {
+      const nowVO = !!msg.viewOnly;
+      const wasVO = ctl.viewOnly;
+      ctl.viewOnly = nowVO;
+      if (nowVO !== wasVO) emitSession({ status: ctl.state });
+      if (msg.fromSetting) {
+        toastConsole(nowVO ? '被控端已切换为仅查看模式：只能看，不能操作' : '被控端已允许键鼠操作');
+      } else if (msg.local && nowVO && ctl.reqViewOnly === false && nowMs() - (ctl.viewOnlyHintAt || 0) > 5000) {
+        ctl.viewOnlyHintAt = nowMs();
+        toastConsole('对方电脑开启了「仅查看模式」（本机设置），需要对方在其设置里关闭后才能操作', true);
+      }
       return;
+    }
     case 'ended':
       finishController(msg.reason || 'ended', msg.message || reasonText(msg.reason));
       return;
@@ -2712,11 +2747,12 @@ function sendToControllerSubscribe(patch = {}) {
   if (!ctl.link || ctl.link.closed) return;
   const msg = {
     type: 'subscribe', auto: !ctl.lockMax, lockMax: ctl.lockMax, display: ctl.display,
-    viewOnly: ctl.viewOnly, clipSync: ctl.clipSync
+    viewOnly: ctl.reqViewOnly, clipSync: ctl.clipSync
   };
-  if (ctl.lockMax) msg.level = LEVELS.length - 1;
+  const maxLv = ctl.path === 'relay' ? Math.min(RELAY_MAX_LEVEL, LEVELS.length - 1) : LEVELS.length - 1;
+  if (ctl.lockMax) msg.level = maxLv;
   Object.assign(msg, patch);
-  if (msg.reset) { msg.lockMax = false; msg.auto = !ctl.lockMax; if (ctl.lockMax) msg.level = LEVELS.length - 1; }
+  if (msg.reset) { msg.lockMax = false; msg.auto = !ctl.lockMax; if (ctl.lockMax) msg.level = maxLv; }
   ctl.link.send(msg);
 }
 function finishController(reason, message, opts = {}) {
@@ -3290,6 +3326,11 @@ function selfInfo() {
       role: m?.role || '', isRelayHub: isRelayHubInfo(m), online: !!m?.online
     };
   });
+  // 当前接入的中继若不在手动列表里（旧配置或其它途径接入），也补一条，保证界面上一定能断开
+  const curHub = state.primaryHubId || state.selfHubHint || '';
+  if (curHub && curHub !== cfg.deviceId && !info.manualPeers.some(m => m.id === curHub)) {
+    info.manualPeers.push({ host: '', port: 0, id: curHub, name: hubInfo ? hubInfo.name : '', role: 'relay', isRelayHub: true, online: true, inferred: true });
+  }
   info.idleTimeoutMs = cfg.idleTimeoutMs; info.allowList = cfg.allowList; info.trustedControllers = cfg.trustedControllers.length;
   info.tempCodes = cfg.tempCodes.map(t => ({ code: t.code, exp: t.exp }));
   info.code = cfg.code;   info.controlling = state.mode === 'controlling' ? { targetId: state.controlling.targetId, targetName: state.controlling.targetName } : null;
@@ -3325,7 +3366,7 @@ function applySettings(patch) {
     if (state.control) {
       state.control.viewOnly = cfg.viewOnly || state.control.reqViewOnly;
       applyRenderConfig({ viewOnly: state.control.viewOnly });
-      state.control.conn.send({ type: 'view_only', viewOnly: state.control.viewOnly });
+      state.control.conn.send({ type: 'view_only', viewOnly: state.control.viewOnly, local: !!cfg.viewOnly, fromSetting: true });
     }
   }
   if (patch.idleTimeoutMs !== undefined) {
@@ -3403,7 +3444,8 @@ const consoleCmd = {
     emitSession({ status: ctl.state });
   },
   set_view_only(cmd) {
-    ctl.viewOnly = !!cmd.on;
+    ctl.reqViewOnly = !!cmd.on;
+    ctl.viewOnly = ctl.reqViewOnly;
     if (ctl.claimed) {
       if (ctl.viewOnly) releasePressedKeysSend();
       sendToControllerSubscribe({});
@@ -3593,23 +3635,37 @@ const consoleServer = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/manual/remove') {
       const body = await readBody(req);
       const raw = String(body.addr || '').trim();
-      const idx = cfg.manualPeers.findIndex(x => `${x.host}:${x.port}` === raw || x.host === raw);
-      if (idx >= 0) { cfg.manualPeers.splice(idx, 1); saveConfig(cfg); }
+      const hubId = String(body.hubId || '').trim();
+      if (!raw && !hubId) return json(res, 400, { ok: false, error: '缺少要删除的地址' });
       const removed = [];
       for (const [k, v] of manualPeers) {
-        if (`${v.host}:${v.port}` === raw || v.host === raw) { removed.push(v); manualPeers.delete(k); manualLastOk.delete(k); }
+        const hit = (!!raw && (`${v.host}:${v.port}` === raw || v.host === raw)) || (!!hubId && v.id === hubId);
+        if (hit) { removed.push(v); manualPeers.delete(k); manualLastOk.delete(k); }
       }
-      for (const v of removed) {
-        if (![...manualPeers.values()].some(x => x.id === v.id && x.online)) {
-          relayNodes.delete(v.id);
-          if (state.selfHubHint === v.id) state.selfHubHint = '';
-          for (const [id, e] of remoteDir) if (id === v.id || e.hub === v.id) remoteDir.delete(id);
-          const c = relayPool.get(v.id);
-          if (c) { try { c.ws.close(); } catch {} }
+      const before = cfg.manualPeers.length;
+      cfg.manualPeers = cfg.manualPeers.filter(entry => {
+        if (raw && (`${entry.host}:${entry.port}` === raw || entry.host === raw)) return false;
+        if (hubId) {
+          const old = removed.find(v => v.host === entry.host && Number(v.port) === Number(entry.port));
+          const cur = manualPeers.get(`${entry.host}:${entry.port}`);
+          if (old || (cur && cur.id === hubId)) return false;
         }
+        return true;
+      });
+      if (cfg.manualPeers.length !== before) saveConfig(cfg);
+      const targets = new Set(removed.map(v => v.id).filter(Boolean));
+      if (hubId) targets.add(hubId);
+      for (const id of targets) {
+        if ([...manualPeers.values()].some(x => x.id === id && x.online)) continue;
+        relayNodes.delete(id);
+        if (state.selfHubHint === id) state.selfHubHint = '';
+        if (state.primaryHubId === id) state.primaryHubId = '';
+        for (const [did, e] of remoteDir) if (did === id || e.hub === id) remoteDir.delete(did);
+        const c = relayPool.get(id);
+        if (c) { try { c.ws.close(); } catch {} }
       }
       scheduleRelayRefresh(100);
-      return json(res, 200, { ok: true, removed: idx >= 0 || removed.length > 0 });
+      return json(res, 200, { ok: true, removed: removed.length > 0 || !!hubId || cfg.manualPeers.length !== before });
     }
     json(res, 404, { ok: false, error: 'not found' });
   } catch (err) {
@@ -3626,6 +3682,8 @@ const STATIC = new Map([
 ]);
 
 const consoleWss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024, perMessageDeflate: false });
+const BOOT_AT = Date.now();
+let earlyTabRefresh = false; // 启动后首个连入的控制台标签只刷新一次（升级重启后把旧页面换成新版页面）
 consoleServer.on('upgrade', (req, socket, head) => {
   try {
     const { pathname } = new URL(req.url, 'http://localhost');
@@ -3637,6 +3695,12 @@ consoleWss.on('connection', ws => {
   ws._alive = true;
   ws.on('pong', () => { ws._alive = true; });
   consoleClients.add(ws);
+  // 自动升级重启后，旧标签页会在约 1.2 秒内自动重连，但它内存里还是旧版页面（可能没有新增的按钮/列表）；
+  // 启动后 3 秒内连入的第一个控制台标签刷新一次，让它加载新版本页面（只刷新一次，不会反复刷新）。
+  if (!earlyTabRefresh && Date.now() - BOOT_AT < 3000) {
+    earlyTabRefresh = true;
+    setTimeout(() => { try { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'refresh_tab' })); } catch {} }, 80);
+  }
   console.log('[fleet] console connected');
   try {
     ws.send(JSON.stringify({ type: 'init', self: selfInfo(), settings: publicSettings(), peers: peerList(), controller: ctlSnapshot() }));
@@ -3737,7 +3801,7 @@ async function openConsoleOnce() {
   if (process.env.RF_NO_OPEN) return;
   await new Promise(r => setTimeout(r, process.env.RF_UPDATED === '1' ? 1800 : 1600));
   if (consoleClients.size) {
-    sendConsole({ type: 'refresh_tab' });
+    if (!earlyTabRefresh) sendConsole({ type: 'refresh_tab' });
     log('已检测到打开中的控制台标签，直接复用并刷新（未重复打开新标签）');
     return;
   }

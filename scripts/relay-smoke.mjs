@@ -232,9 +232,43 @@ try {
     await sleep(200);
   }
 
-  // 删除手动添加的中继后：断开并停止自动重连，列表恢复干净
-  const rm = await postJson(A, '/api/manual/remove', { addr: `127.0.0.1:${RELAY_PORT}` });
-  ok('设置里可删除手动添加的中继', rm.ok === true, `removed=${rm.removed}`);
+  // 经中继手动「锁定最高画质」时，实际档位仍必须封顶在「标清」：否则几 Mbps 的中继出口被帧堆满，点击后要 1～2 秒才看到画面
+  {
+    const cA = await openConsole(A);
+    const curA = cA.cursor();
+    cA.cmd('connect', { peerId: selfB0.deviceId, code: selfB0.code });
+    const evA = await cA.waitAfter(curA, x => x.type === 'session' && x.peer?.id === selfB0.deviceId && ['connected', 'queued'].includes(x.status), 15000, 'A connects B');
+    ok('A 经中继控制 B 成功', evA.status === 'connected' && evA.path === 'relay' && evA.claimed === true, `path=${evA.path}`);
+    const cur2 = cA.cursor();
+    cA.cmd('subscribe', { lockMax: true });
+    const fr = await cA.waitAfter(cur2, x => x.type === 'frame' && x.stats && x.stats.lockMax === true, 12000, 'relay locked frame');
+    ok('经中继锁定最高画质时实际档位被限制在「标清」以内', fr.stats.level <= 1 && fr.stats.name === '标清', `level=${fr.stats.level} name=${fr.stats.name} fps=${fr.stats.fps} ${fr.width}x${fr.height}`);
+    ok('经中继帧率不超过标清上限（8fps）', fr.stats.fps <= 8, `fps=${fr.stats.fps}`);
+    // 仅查看开关：被控端本机开了「仅查看模式」时控制端点「关」不能假装成功；
+    // 被控端关掉本机只读后，控制端要立即恢复可操作（旧版这里会残留仅查看请求，关了也操作不了）
+    const curV = cA.cursor();
+    await postJson(B, '/api/settings', { viewOnly: true });
+    const voOn = await cA.waitAfter(curV, x => x.type === 'session' && x.peer?.id === selfB0.deviceId && x.viewOnly === true, 8000, 'viewOnly on via B local setting').catch(() => null);
+    ok('被控端本机开启「仅查看模式」时控制端能同步到状态', !!voOn, voOn ? 'viewOnly=true' : 'no session viewOnly=true');
+    cA.cmd('set_view_only', { on: false });
+    await sleep(900);
+    const lastVO = [...cA.msgs].reverse().find(x => x.type === 'session' && x.peer?.id === selfB0.deviceId);
+    ok('对端本机只读时，控制端点「关」后仍显示真实状态（不会假装已关闭）', !!lastVO && lastVO.viewOnly === true, `viewOnly=${lastVO && lastVO.viewOnly}`);
+    const curV2 = cA.cursor();
+    await postJson(B, '/api/settings', { viewOnly: false });
+    const voOff = await cA.waitAfter(curV2, x => x.type === 'session' && x.peer?.id === selfB0.deviceId && x.viewOnly === false && x.claimed === true, 8000, 'viewOnly off after B setting cleared').catch(() => null);
+    ok('被控端关闭本机只读后，控制端立即恢复可操作（不再残留仅查看）', !!voOff, voOff ? 'viewOnly=false' : 'still viewOnly');
+    const lastB = await apiSelf(B);
+    ok('被控端本机仅查看设置已恢复关闭', lastB.viewOnly === false, `viewOnly=${lastB.viewOnly}`);
+    cA.cmd('release', {});
+    await sleep(400);
+    cA.close();
+    await sleep(250);
+  }
+
+  // 删除手动添加的中继后：断开并停止自动重连，列表恢复干净（界面「断开中继」按钮走的是 hubId 删除）
+  const rm = await postJson(A, '/api/manual/remove', { hubId });
+  ok('设置里可删除中继（按当前中继线路删除）', rm.ok === true, `removed=${rm.removed}`);
   const gone = await waitFor(async () => {
     const s = await apiSelf(A);
     const list = await apiPeers(A);
