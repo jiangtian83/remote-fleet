@@ -5,14 +5,34 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocket } from 'ws';
-import { Monitor } from 'node-screenshots';
-import sharp from 'sharp';
-import { mouse, keyboard, Button, Key, Point } from '@nut-tree-fork/nut-js';
+import { loadNative, respawnAndWait } from '../fleet/native.js';
 import { MSG, send, safeParse, QUALITY } from '../shared/protocol.js';
 import { createMacPointer } from './pointer-mac.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AGENT_VERSION = 'v7-ime';
+
+// 原生依赖动态加载 + 自愈（与 fleet/index.js 同一套逻辑，避免静态 import 失败直接崩进程）
+const native = await loadNative({ log: m => console.log('[agent]', m) });
+if (native.needRespawn) {
+  console.log('[agent] 原生依赖已补装完成，正在重启进程以加载新模块…');
+  await respawnAndWait();
+}
+if (!native.ok) {
+  console.error(`[agent] ⚠ ${native.message}`);
+  for (const h of native.hints) console.error(`[agent]   · ${h}`);
+}
+const Monitor = native.Monitor;
+const sharp = native.sharp;
+const mouse = native.mouse;
+const keyboard = native.keyboard;
+const Button = native.Button;
+const Key = native.Key;
+const Point = native.Point;
+function nativeError(kind) {
+  const why = native.problems.length ? `：${native.problems.map(p => `${p.module} ${p.why}`).join('；')}` : '';
+  return new Error(`${kind}不可用（原生依赖缺失${why}）`);
+}
 const CONFIG_FILE = process.env.AGENT_CONFIG || path.join(__dirname, 'config.json');
 const DEFAULT_URLS = ['ws://127.0.0.1:8080/ws'];
 
@@ -64,7 +84,7 @@ pointerReady.then(p => {
 });
 
 // 降低点击/按键的固定延迟，其余输入保持默认
-try { mouse.config.autoDelayMs = 0; } catch {}
+if (mouse) try { mouse.config.autoDelayMs = 0; } catch {}
 
 let inputChain = Promise.resolve();
 function enqueueInput(event) {
@@ -80,6 +100,7 @@ function enqueueInput(event) {
 }
 
 async function getMonitor() {
+  if (!Monitor) throw nativeError('屏幕采集');
   const monitors = await Monitor.all();
   if (!monitors.length) throw new Error('no display detected');
   return monitors[Math.min(cfg.displayIndex, monitors.length - 1)];
@@ -113,6 +134,7 @@ async function captureFrame(gen) {
     const imgH = Number(typeof img.height === 'function' ? img.height() : img.height) || sourceSize.height;
     if (gen !== captureGen) return;
     const targetW = current.width > 0 ? Math.min(current.width, imgW) : 0;
+    if (!sharp) throw nativeError('图像编码');
     let pipeline = sharp(raw, { raw: { width: imgW, height: imgH, channels: 4 } });
     if (targetW && targetW < imgW) pipeline = pipeline.resize({ width: targetW, withoutEnlargement: true });
     const { data: out, info } = await pipeline
@@ -173,7 +195,7 @@ function applyRenderConfig(msg) {
 }
 
 function mapKey(code) {
-  if (!code) return null;
+  if (!code || !Key) return null;
   const pick = name => (typeof Key[name] === 'number' ? Key[name] : null);
   const direct = pick(code);
   if (direct !== null) return direct;
@@ -193,6 +215,7 @@ function mapKey(code) {
 }
 
 function buttonOf(name) {
+  if (!Button) return null;
   if (name === 'right') return Button.RIGHT;
   if (name === 'middle') return Button.MIDDLE;
   return Button.LEFT;
@@ -276,6 +299,7 @@ async function logMoveDiag(ev, tx, ty, via) {
 
 async function applyInput(ev) {
   if (!ev) return;
+  if (!native.inputOk) throw nativeError('键鼠注入');
   const scaleX = sourceSize.width && ev.viewWidth ? sourceSize.width / ev.viewWidth : 1;
   const scaleY = sourceSize.height && ev.viewHeight ? sourceSize.height / ev.viewHeight : 1;
   switch (ev.action) {

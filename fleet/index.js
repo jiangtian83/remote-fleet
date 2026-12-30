@@ -12,9 +12,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { Monitor } from 'node-screenshots';
-import sharp from 'sharp';
-import { mouse, keyboard, Button, Key, Point } from '@nut-tree-fork/nut-js';
+import { loadNative, respawnAndWait } from './native.js';
 import { createMacPointer } from '../agent/pointer-mac.js';
 import {
   loadIdentity, idFromCert, generateEphemeral, importSpki,
@@ -32,7 +30,36 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v12';
+const VERSION = 'peer-v13';
+
+// ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
+// 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
+// “Cannot find native binding”）。现在改为动态加载：缺本平台原生包时用本机 npm 自动补装并重启进程；
+// 实在补不上则降级运行（控制台 / 中继 / 文件互读照常），并在日志与控制台里给出可读提示。
+const native = await loadNative({ log: m => console.log('[fleet]', m) });
+if (native.needRespawn) {
+  console.log('[fleet] 原生依赖已补装完成，正在重启进程以加载新模块…');
+  await respawnAndWait();
+}
+if (!native.ok) {
+  console.error(`[fleet] ⚠ ${native.message}`);
+  for (const h of native.hints) console.error(`[fleet]   · ${h}`);
+}
+const Monitor = native.Monitor;
+const sharp = native.sharp;
+const mouse = native.mouse;
+const keyboard = native.keyboard;
+const Button = native.Button;
+const Key = native.Key;
+const Point = native.Point;
+const nativeStatus = {
+  ok: native.ok, capture: native.captureOk, input: native.inputOk,
+  message: native.message, hints: native.hints
+};
+function nativeError(kind) {
+  const why = native.problems.length ? `：${native.problems.map(p => `${p.module} ${p.why}`).join('；')}` : '';
+  return new Error(`${kind}不可用（原生依赖缺失${why}）`);
+}
 // 互通协议版本：同协议的新版本可以互相控制/读文件（旧版本不认新版本号会显示“需升级”，这是 v6→v7 的老问题）
 const PROTO = 1;
 const KNOWN_BRIDGE_MAX = 8; // 2..8 这些版本号之间协议互通，直接放行
@@ -156,6 +183,7 @@ function endControllingMode() {
 // ---------- 屏幕列表 / 采集 ----------
 async function listMonitors() {
   try {
+    if (!Monitor) throw nativeError('屏幕采集');
     const all = await Monitor.all();
     state.monitors = all.map((m, i) => ({
       index: i, id: Number(typeof m.id === 'function' ? m.id() : i),
@@ -170,6 +198,7 @@ async function listMonitors() {
 }
 async function refreshSourceSize() {
   try {
+    if (!Monitor) throw nativeError('屏幕采集');
     const all = await Monitor.all();
     if (!all.length) return;
     const m = all[Math.min(cfg.displayIndex || 0, all.length - 1)];
@@ -177,6 +206,7 @@ async function refreshSourceSize() {
   } catch (err) { console.error('[fleet] monitor:', err.message); }
 }
 async function getMonitor(index) {
+  if (!Monitor) throw nativeError('屏幕采集');
   const all = await Monitor.all();
   if (!all.length) throw new Error('no display detected');
   return all[Math.min(Math.max(0, index | 0), all.length - 1)];
@@ -289,6 +319,7 @@ async function captureFrame(gen) {
       const captureMs = nowMs() - tCap;
       prefetchNext(monitor, r.display);   // 编码当前帧的同时，后台已开始抓下一帧
       const targetW = lvl.width > 0 ? Math.min(lvl.width, imgW) : 0;
+      if (!sharp) throw nativeError('图像编码');
       let pipeline = sharp(raw, { raw: { width: imgW, height: imgH, channels: 4 } });
       if (targetW && targetW < imgW) pipeline = pipeline.resize({ width: targetW, withoutEnlargement: true });
       const tEnc = nowMs();
@@ -435,8 +466,8 @@ pointerReady.then(p => {
   if (p) log('鼠标移动后端: CGWarp 原生助手');
   else if (process.platform === 'darwin') log('鼠标移动后端: nut-js（若鼠标无法移动，请执行 xcode-select --install 后重启）');
 });
-try { mouse.config.autoDelayMs = 0; } catch {}
-try { keyboard.config.autoDelayMs = 0; } catch {}
+if (mouse) try { mouse.config.autoDelayMs = 0; } catch {}
+if (keyboard) try { keyboard.config.autoDelayMs = 0; } catch {}
 
 const inputQueue = [];
 let inputPumping = false;
@@ -482,7 +513,7 @@ async function releaseAllInputs() {
   heldButtons.clear();
 }
 function mapKey(code) {
-  if (!code) return null;
+  if (!code || !Key) return null;
   const pick = name => (typeof Key[name] === 'number' ? Key[name] : null);
   const direct = pick(code);
   if (direct !== null) return direct;
@@ -501,6 +532,7 @@ function mapKey(code) {
   return pick(aliases[code] || code);
 }
 function buttonOf(name) {
+  if (!Button) return null;
   if (name === 'right') return Button.RIGHT;
   if (name === 'middle') return Button.MIDDLE;
   return Button.LEFT;
@@ -637,6 +669,7 @@ async function typeText(text) {
 }
 async function applyInput(ev) {
   if (!ev) return;
+  if (!native.inputOk) throw nativeError('键鼠注入');
   const scaleX = state.sourceSize.width && ev.viewWidth ? state.sourceSize.width / ev.viewWidth : 1;
   const scaleY = state.sourceSize.height && ev.viewHeight ? state.sourceSize.height / ev.viewHeight : 1;
   switch (ev.action) {
@@ -3063,7 +3096,8 @@ function selfInfoPublic() {
     version: VERSION, proto: PROTO, state: state.mode, relay: !!cfg.relay, relayPort: cfg.port,
     hub: state.primaryHubId || state.selfHubHint || '', fingerprint: identity.fingerprint.slice(0, 32),
     controlled: state.control ? { name: state.control.name, deviceId: state.control.deviceId, since: state.control.startedAt, path: state.control.path, viewOnly: state.control.viewOnly } : null,
-    queue: state.queue.length, viewOnly: cfg.viewOnly, blockInbound: cfg.blockInbound
+    queue: state.queue.length, viewOnly: cfg.viewOnly, blockInbound: cfg.blockInbound,
+    native: nativeStatus
   };
 }
 function selfInfo() {
@@ -3548,6 +3582,7 @@ log(`  控制台(仅本机): http://127.0.0.1:${state.consolePort}`);
 log(`  节点服务(wss): ${cfg.port}（/peer 直连, /relay 中继）  UDP 发现: ${DISC_PORT}`);
 log(`  中继能力: ${cfg.relay ? '已开启' : '未开启（可在控制台打开）'}   禁止接管: ${cfg.blockInbound ? '是' : '否'}   仅查看: ${cfg.viewOnly ? '是' : '否'}`);
 log(`  文件互读: ${cfg.fileShare !== false ? `开（已配对设备可只读浏览本机 ${(cfg.shares || []).filter(s => s.enabled !== false).length} 个磁盘/目录）` : '关'}`);
+if (!native.ok) log(`  ⚠ ${native.message}（被控/键鼠不可用；控制台、中继、文件互读不受影响）`);
 if (process.platform === 'darwin') log('macOS 提示：首次需授权「屏幕录制」与「辅助功能」，改完请重启本程序');
 {
   const up = updater.snapshot();

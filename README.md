@@ -71,6 +71,11 @@ cd remote-fleet
 
 > Windows 启动脚本 `start-fleet.bat` 必须是 **CRLF 换行**（仓库已用 `.gitattributes` 锁定）。如果双击后报 `'f' is not recognized`、`'--no-audit' is not recognized` 之类的错，说明脚本被转成了 LF 换行（Git 客户端 / 编辑器 / 解压工具常见），重新下载压缩包即可。
 
+> **不要在 WSL 里装依赖。** `node-screenshots` 与 `sharp` 的原生包是按平台分发的可选依赖：在 WSL（Linux）里 `npm install` 只会装 Linux 版，之后用 Windows 的 Node 运行就会报 `Cannot find native binding`。
+> peer-v13 起程序会自愈：启动时发现缺本平台原生包，会自动用**本机** npm 补装并重启进程；补不上也不会崩，控制台顶部会显示中文提示（此时控制台 / 中继 / 文件互读照常，只有「被控」和「键鼠注入」不可用）。
+> 想手动修：在程序目录用 **cmd / PowerShell**（不是 WSL）执行 `npm install`；仍不行就删掉 `node_modules` 和 `package-lock.json` 再 `npm install`。也可以先跑自检：`node fleet/native.js`。
+> 另外 `node-screenshots` 要求 **Node.js ≥ 20**，版本过低时同样会给出提示。
+
 ### 3) 配对（只做一次）
 
 两台电脑都启动后，同一局域网里对方会自动出现在「设备」页。点「远程控制」或「看文件」，输入对方屏幕上的 6 位连接码即完成配对——一次配对两边互信，之后不用再输。
@@ -107,6 +112,7 @@ fleet/            一体端主程序（装在哪台，哪台既能控人也能�
   guard.js        被控端浮窗
   group.js        设备群
   identity.js     设备身份与配对
+  native.js       原生依赖自检 / 自愈（缺本平台原生包时自动补装并重启）
   updater.js      自动更新
   console/        控制台前端：app.js（设备/文件/设置）、viewer.js（预览弹窗）、
                   office.js（纯前端 docx / xlsx / pptx / csv 渲染）

@@ -1,14 +1,14 @@
 {
   "name": "remote-fleet",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "private": true,
-  "description": "Remote Fleet peer-v12: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, no session needed), one-code read-only disk sharing",
+  "description": "Remote Fleet peer-v13: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, no session needed), one-code read-only disk sharing, native-dependency self-healing (auto-repairs node_modules installed under WSL/other platforms)",
   "type": "module",
   "scripts": {
     "server": "node server/index.js",
     "agent": "node agent/index.js",
     "fleet": "node fleet/index.js",
-    "check": "node --check fleet/index.js && node --check fleet/identity.js && node --check fleet/guard.js && node --check fleet/updater.js && node --check fleet/shares.js && node --check fleet/group.js && node --check fleet/fs.js && node --check fleet/console/app.js && node --check fleet/console/viewer.js && node --check fleet/console/office.js && node --check server/index.js && node --check agent/index.js && node --check shared/protocol.js",
+    "check": "node --check fleet/index.js && node --check fleet/native.js && node --check fleet/identity.js && node --check fleet/guard.js && node --check fleet/updater.js && node --check fleet/shares.js && node --check fleet/group.js && node --check fleet/fs.js && node --check fleet/console/app.js && node --check fleet/console/viewer.js && node --check fleet/console/office.js && node --check server/index.js && node --check agent/index.js && node --check shared/protocol.js",
     "smoke": "node scripts/fleet-smoke.mjs",
     "smoke:share": "node scripts/share-smoke.mjs",
     "smoke:clip": "node scripts/clip-smoke.mjs",

@@ -11,6 +11,12 @@ const ROOT = path.resolve('.tmp-smoke');
 fs.rmSync(ROOT, { recursive: true, force: true });
 fs.mkdirSync(ROOT, { recursive: true });
 const VERBOSE = !!process.env.SMOKE_VERBOSE;
+// 当前源码版本（不硬编码，升级版本号时本测试无需同步修改）
+const BASE_VERSION = (() => {
+  const m = /const VERSION = '(peer-v\d+)';/.exec(fs.readFileSync(path.resolve('fleet/index.js'), 'utf8'));
+  if (!m) throw new Error('无法从 fleet/index.js 解析 VERSION');
+  return m[1];
+})();
 const BASE = 18600;
 const DISC = 18690;
 const procs = new Map();
@@ -137,7 +143,10 @@ try {
   ok('设备 ID 由公钥派生（32 位 hex）且互不相同',
     /^[0-9a-f]{32}$/.test(selfA.deviceId) && new Set([selfA.deviceId, selfB.deviceId, selfC.deviceId, selfD.deviceId]).size === 4,
     `${selfA.deviceId} / ${selfB.deviceId}`);
-  ok('版本为 peer-v12', selfA.version === 'peer-v12');
+  ok(`版本为 ${BASE_VERSION}`, selfA.version === BASE_VERSION);
+  ok('原生依赖自检通过（/api/self 报告 native.ok）',
+    !!(selfA.native && selfA.native.ok === true && selfA.native.capture && selfA.native.input),
+    selfA.native ? selfA.native.message : '缺少 native 字段');
   ok('/api/info 不泄露连接码与信任信息',
     await (async () => {
       const info = await (await fetch(`http://127.0.0.1:${B.consolePort}/api/info`)).json();

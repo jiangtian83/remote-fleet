@@ -6,6 +6,7 @@ const els = {
   selfName: $('selfName'), selfMeta: $('selfMeta'), selfCode: $('selfCode'), selfState: $('selfState'),
   copyCodeBtn: $('copyCodeBtn'), tempCodeRow: $('tempCodeRow'), tempBtn: $('tempBtn'), revokeTempBtn: $('revokeTempBtn'), rotateBtn: $('rotateBtn'),
   ctrlBanner: $('ctrlBanner'), ctrlBannerText: $('ctrlBannerText'), ctrlBannerSub: $('ctrlBannerSub'), kickBtn: $('kickBtn'), queueNote: $('queueNote'),
+  nativeWarn: $('nativeWarn'), nativeWarnText: $('nativeWarnText'), nativeWarnSub: $('nativeWarnSub'),
   optBlock: $('optBlock'), optViewOnly: $('optViewOnly'), optRelay: $('optRelay'), optIdle: $('optIdle'), saveIdleBtn: $('saveIdleBtn'),
   optClipLink: $('optClipLink'), optClipLinkAuto: $('optClipLinkAuto'),
   optAutoUpdate: $('optAutoUpdate'), updCur: $('updCur'), updState: $('updState'), updCheckBtn: $('updCheckBtn'), updNote: $('updNote'),
@@ -220,6 +221,13 @@ function renderSelf() {
     els.ctrlBannerText.textContent = `${self.controlled.name} 正在控制本机`;
     els.ctrlBannerSub.textContent = `已连 ${fmtDur(Date.now() - self.controlled.since)} · 路径 ${self.controlled.path === 'relay' ? '中继' : self.controlled.path === 'lan' ? '局域网' : '直连'}${self.controlled.viewOnly ? ' · 仅查看' : ''}`;
   } else els.ctrlBanner.classList.add('hidden');
+  // 原生依赖异常（例如在 WSL 里装依赖导致缺本平台原生包）：给出可读提示，而不是让程序直接崩
+  const nv = self.native;
+  if (nv && nv.ok === false) {
+    els.nativeWarn.classList.remove('hidden');
+    els.nativeWarnText.textContent = nv.message || '原生依赖异常';
+    els.nativeWarnSub.textContent = (nv.hints || []).join('\n');
+  } else if (els.nativeWarn) els.nativeWarn.classList.add('hidden');
   if (self.state === 'controlled' && self.queue) {
     els.queueNote.classList.remove('hidden');
     els.queueNote.textContent = `另有 ${self.queue} 台设备正在排队等待接管`;
