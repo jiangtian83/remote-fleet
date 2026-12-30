@@ -90,8 +90,100 @@ cd remote-fleet
 - **剪贴板**：会话中直接 `Ctrl+C` / `Ctrl+V`；不想互通就在工具栏取消勾选「剪贴板互通」。**不开远程控制也能用**：设备卡片上点「发剪贴板 / 取剪贴板」，或在「设置 → 跨机剪贴板」里打开自动同步。
 - **看文件 / 在线预览**：「文件」页选设备 → 逐层打开目录 → 点文件名或「预览」按钮；「下载」保存到本机。
 - **把自己的目录给对方看**：「设置 → 共享空间」勾选目录（系统盘默认隐藏）。
-- **跨公网（不装第三方软件）**：在任意一台有公网 IP 的机器上跑本仓库自带的独立中继 `relay/server.mjs`（`npm i ws` 后 `node relay/server.mjs`，默认监听 `17600`，放行入站 TCP 17600），然后两台电脑各自在「设置 → 手动添加设备」里填 `公网IP:17600` 即可。中继只转发密文，不持有会话密钥；也可直接在控制台打开本机的「允许作为中继转发」并填对外可达地址。
+- **跨公网（不装第三方软件）**：两台电脑各自在「设置 → 手动添加设备 / 中继」里填同一个中继地址 `公网IP:17600` 即可。中继可以自己一键搭（`start-relay.bat` / `./start-relay.sh`），详见下面的 [跨网段 / 自建中继部署教程](#跨网段--自建中继部署教程peer-v17-起)。中继只转发密文，不持有会话密钥。
 - **自动更新**：「设置 → 软件更新」，默认开启，可手动「检查更新 / 立即更新」。
+
+---
+
+## 跨网段 / 自建中继部署教程（peer-v17 起）
+
+两台电脑不在同一局域网、又不想装 Tailscale / ZeroTier 之类第三方软件时，用压缩包里自带的独立中继 `relay/server.mjs`。它只转发端到端加密后的密文，**不持有会话密钥**，看不到画面、剪贴板和文件；直连可达时仍然优先点对点直连。
+
+### 方式一：直接用朋友已架好的中继（不用部署）
+
+自己什么都不用装：打开「设置 → 手动添加设备 / 中继」，填对方给的 `公网IP:17600`（或域名）并保存。看到名字带 `Relay`、状态「在线」的节点就是接上了；两台电脑各自添加同一个中继后，在「设备」页互相看到对方，输一次 6 位连接码配对即可。
+
+### 方式二：一键启动中继（任意一台有公网 IP 的电脑）
+
+把 `remote-fleet-peer.zip` 解压到中继机器（Windows / macOS / Linux 均可，需 Node.js 16+，推荐 22）：
+
+```bash
+# Windows：双击 start-relay.bat
+# macOS / Linux：
+./start-relay.sh
+```
+
+首次会自动补装 `ws`，终端打印 `hubId=... 监听 0.0.0.0:17600 名称=RF Relay` 即启动成功。接着让这台机器的 **TCP 17600 入站** 可达：
+
+- Windows：Windows Defender 防火墙 → 入站规则 → 放行 TCP 17600；
+- 云服务器：除了系统防火墙，**还必须在云厂商控制台放行安全组入站 TCP 17600**（阿里云 / 腾讯云 / 华为云均如此）。只改系统防火墙、忘改安全组是最常见的「连不上」原因；
+- 家用宽带没有公网 IP 时，用有公网 IP 的云服务器，或在路由器上给中继机做端口映射。
+
+### 方式三：Linux 云服务器常驻（systemd，适合长期用）
+
+只需 3 个文件：`relay/server.mjs`、`fleet/identity.js`、`package.json`（内容含 `"type":"module"` 与 `ws` 依赖）：
+
+```bash
+mkdir -p /opt/rf-relay/relay /opt/rf-relay/fleet
+# 上传 relay/server.mjs、fleet/identity.js 到对应目录
+# /opt/rf-relay/package.json 内容：{"type":"module","dependencies":{"ws":"^8.23.4"}}
+cd /opt/rf-relay && npm install ws@8 --no-audit --no-fund
+```
+
+创建 `/etc/systemd/system/rf-relay.service`：
+
+```ini
+[Unit]
+Description=Remote Fleet Relay Hub
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/rf-relay
+Environment=RF_RELAY_NAME=我的中继
+Environment=RF_RELAY_PUBLIC=你的公网IP或域名
+ExecStart=/usr/bin/node /opt/rf-relay/relay/server.mjs
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+systemctl daemon-reload && systemctl enable --now rf-relay
+systemctl status rf-relay --no-pager
+firewall-cmd --add-port=17600/tcp --permanent && firewall-cmd --reload
+```
+
+> `package.json` **必须**带 `"type":"module"`，否则 `fleet/identity.js` 会被 Node 当 CommonJS 解析，报 `SyntaxError: Cannot use import statement outside a module`。
+
+### 两台电脑接入
+
+1. 两台都启动 Remote Fleet，各自在「设置 → 手动添加设备 / 中继」填 `中继IP:17600`（填同一个）。
+2. 回到「设备」页，会看到 `Relay` 节点在线；两台通过中继目录互相看到对方，点「远程控制」或「看文件」，输入对方 6 位连接码配对一次即可。
+3. 也可以拿一台已公网可达的电脑直接当中继：控制台「设置 → 允许作为中继转发」打开，并在「对外可达地址」填自己的 `公网IP:17600`，效果相同。
+
+### 自检与排错
+
+| 现象 | 排查 |
+|---|---|
+| 添加中继提示「超时 / 无法连接」 | 先查云安全组和系统防火墙是否放行**入站 TCP 17600**；中继机执行 `ss -lntp` 确认 17600 在监听；客户端执行 `nc -vz 中继IP 17600`（Windows：`Test-NetConnection 中继IP -Port 17600`） |
+| 中继机报 `Cannot find module 'ws'` | 在中继目录执行 `npm install ws@8` |
+| 服务反复重启、日志有 `Cannot use import statement` | 检查中继目录 `package.json` 是否含 `"type":"module"` |
+| 能看到中继但看不到另一台电脑 | 确认两台都成功接入同一个中继（启动日志有「已接入中继」），且两台都填了同一个中继地址 |
+
+### 中继环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `RF_RELAY_PORT` | 中继监听端口，默认 `17600` |
+| `RF_RELAY_NAME` | 中继在设备列表里的显示名，默认 `RF Relay` |
+| `RF_RELAY_PUBLIC` | 对外可达 IP / 域名，写进目录方便客户端识别 |
+| `RF_RELAY_CONFIG` | 中继身份证书保存路径，默认 `relay/relay-config.json` |
+| `RF_RELAY_HOST` | 监听地址，默认 `0.0.0.0` |
+
+中继与客户端之间使用 mTLS 双向证书认证，证书指纹即 `hubId`；中继只按设备 ID 转发密文，不参与加解密。
 
 ---
 
@@ -100,6 +192,7 @@ cd remote-fleet
 | 用途 | 默认 | 说明 |
 |------|------|------|
 | 节点服务 | `wss://0.0.0.0:17600` | `/peer` 直连，`/relay` 中继（`RF_PORT` 可改） |
+| 独立中继（Hub） | `wss://0.0.0.0:17600` | `relay/server.mjs`，入站 TCP 17600（`RF_RELAY_PORT` 可改） |
 | 局域网发现 | UDP `17601` | `RF_DISCOVERY_PORT` 可改 |
 | 控制台 | `http://127.0.0.1:17601` | **仅本机可访问**（`RF_CONSOLE_PORT` 可改） |
 | 中继/管理服务端 | `http://0.0.0.0:8080` | `npm run server`（`PORT`、`OPERATOR_TOKEN` 可改） |
@@ -121,11 +214,14 @@ fleet/            一体端主程序（装在哪台，哪台既能控人也能�
   console/        控制台前端：app.js（设备/文件/设置）、viewer.js（预览弹窗）、
                   office.js（纯前端 docx / xlsx / pptx / csv 渲染）
 agent/            旧版被控端（index.js）与 macOS 原生指针/浮窗（pointer-mac.js、native/）
+relay/            独立中继服务端（server.mjs，跨网段/跨公网转发密文）
 server/           中继 / 管理服务端（npm run server）
 shared/           协议常量
 scripts/          冒烟测试
 start-fleet.bat   Windows 启动脚本
 start-fleet.sh    macOS / Linux 启动脚本
+start-relay.bat   Windows 一键启动中继
+start-relay.sh    macOS / Linux 一键启动中继
 ```
 
 运行时产生、**不会**进仓库的内容：`fleet/config.json`（连接码与配对关系）、`fleet/audit.jsonl`（审计日志）、`fleet/clip/`（剪贴板缓存）、`data/`（状态、更新备份、下载缓存）、`agent/config.json`、`server/state.json`。
@@ -144,6 +240,7 @@ start-fleet.sh    macOS / Linux 启动脚本
 | `RF_UPDATE_NO_RESTART=1` | 更新后不自动重启 |
 | `RF_UPDATE_INITIAL_MS` | 首次检查更新的延迟（毫秒） |
 | `RF_CONFIG` | 指定配置文件路径 |
+| `RF_RELAY_PORT` / `RF_RELAY_NAME` / `RF_RELAY_PUBLIC` / `RF_RELAY_CONFIG` / `RF_RELAY_HOST` | 独立中继 `relay/server.mjs` 的端口 / 显示名 / 对外地址 / 证书路径 / 监听地址 |
 
 ---
 
