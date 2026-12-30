@@ -30,7 +30,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v16';
+const VERSION = 'peer-v17';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -2278,7 +2278,7 @@ function peerList() {
   };
   for (const e of remoteDir.values()) {
     if (now - (e._seen || 0) > 15000) continue;
-    upsert(e.id, { ...e, _seen: undefined }, normalizeAddrs(e.addrs), 'relay-dir');
+    upsert(e.id, { ...e, online: true, _seen: undefined }, normalizeAddrs(e.addrs), 'relay-dir');
   }
   for (const p of lanPeers.values()) {
     if (now - p.lastSeen > LAN_TTL_MS) continue;

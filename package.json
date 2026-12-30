@@ -1,14 +1,14 @@
 {
   "name": "remote-fleet",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "private": true,
-  "description": "Remote Fleet peer-v16: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, native CF_HDROP file paste works in WeChat), one-code read-only disk sharing, no nested control (controller cannot be controlled), native-dependency self-healing and WSL/XWayland compatibility",
+  "description": "Remote Fleet peer-v17: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, native CF_HDROP file paste works in WeChat), one-code read-only disk sharing, no nested control (controller cannot be controlled), standalone relay server for cross-network access, native-dependency self-healing and WSL/XWayland compatibility",
   "type": "module",
   "scripts": {
     "server": "node server/index.js",
     "agent": "node agent/index.js",
     "fleet": "node fleet/index.js",
-    "check": "node --check fleet/index.js && node --check fleet/native.js && node --check fleet/identity.js && node --check fleet/guard.js && node --check fleet/updater.js && node --check fleet/shares.js && node --check fleet/group.js && node --check fleet/fs.js && node --check fleet/console/app.js && node --check fleet/console/viewer.js && node --check fleet/console/office.js && node --check server/index.js && node --check agent/index.js && node --check shared/protocol.js",
+    "check": "node --check fleet/index.js && node --check fleet/native.js && node --check fleet/identity.js && node --check fleet/guard.js && node --check fleet/updater.js && node --check fleet/shares.js && node --check fleet/group.js && node --check fleet/fs.js && node --check fleet/console/app.js && node --check fleet/console/viewer.js && node --check fleet/console/office.js && node --check server/index.js && node --check agent/index.js && node --check shared/protocol.js && node --check relay/server.mjs",
     "smoke": "node scripts/fleet-smoke.mjs",
     "smoke:share": "node scripts/share-smoke.mjs",
     "smoke:clip": "node scripts/clip-smoke.mjs",
