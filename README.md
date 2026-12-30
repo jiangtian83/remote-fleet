@@ -76,6 +76,8 @@ cd remote-fleet
 > 想手动修：在程序目录用 **cmd / PowerShell**（不是 WSL）执行 `npm install`；仍不行就删掉 `node_modules` 和 `package-lock.json` 再 `npm install`。也可以先跑自检：`node fleet/native.js`。
 > 另外 `node-screenshots` 要求 **Node.js ≥ 20**，版本过低时同样会给出提示。
 
+> **WSL 里也能启动了（peer-v14 起）**：WSLg 的 Wayland 合成器协议版本与 `xcap/libwayshot` 不兼容，会在启动时抛 `UnsupportedVersion` 并让 Rust 直接 abort（JS 捕获不到）。`start-fleet.sh` 与 `fleet/native.js` 会自动检测 WSL，清除 `WAYLAND_DISPLAY`、设 `XDG_SESSION_TYPE=x11`，强制使用 WSLg 自带的 XWayland（X11）后端；同时首次截图探测在独立子进程里进行，即使图形会话不兼容也不会再整程序崩溃，而会降级运行并在控制台给出提示。要获得最完整的被控体验（含键鼠注入），仍推荐在 Windows 侧双击 `start-fleet.bat`。
+
 ### 3) 配对（只做一次）
 
 两台电脑都启动后，同一局域网里对方会自动出现在「设备」页。点「远程控制」或「看文件」，输入对方屏幕上的 6 位连接码即完成配对——一次配对两边互信，之后不用再输。

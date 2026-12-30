@@ -23,6 +23,29 @@ export const ROOT = path.resolve(__dirname, '..');
 // 这三个模块里含原生代码；libnut 三个平台包是普通依赖（os 字段覆盖三平台），不受影响
 export const NATIVE_MODULES = ['node-screenshots', 'sharp', '@nut-tree-fork/nut-js'];
 
+// ---------- WSL / Wayland 兼容 ----------
+// xcap（node-screenshots 的 Linux 后端）用 wayland_detect() 判断：
+//   XDG_SESSION_TYPE == "wayland" || WAYLAND_DISPLAY 含 "wayland"
+// 一旦判定为 Wayland，get_scale_factor() 会调用 libwayshot_xcap::WayshotConnection::new()，
+// WSLg 的 Wayland 合成器协议版本不被支持 → Rust panic `UnsupportedVersion` → 进程直接 abort，
+// JS 的 try/catch 完全抓不住。WSLg 同时提供 XWayland（DISPLAY=:0），强制切 X11 后端即可正常截图。
+export function isWsl() {
+  if (process.platform !== 'linux') return false;
+  if (process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP) return true;
+  try { return /microsoft/i.test(fs.readFileSync('/proc/version', 'utf8')); } catch { return false; }
+}
+export function forceX11OnWsl() {
+  if (!isWsl()) return false;
+  const wasWayland = !!process.env.WAYLAND_DISPLAY ||
+    String(process.env.XDG_SESSION_TYPE || '').toLowerCase() === 'wayland';
+  if (!wasWayland) return false;
+  delete process.env.WAYLAND_DISPLAY;
+  process.env.XDG_SESSION_TYPE = 'x11';
+  return true;
+}
+// 必须在任何原生模块 import 之前生效；本模块由 fleet/index.js 静态 import，因此时机满足
+export const wslX11Forced = forceX11OnWsl();
+
 const OS_TOKENS = new Set(['win32', 'darwin', 'linux', 'linuxmusl', 'openharmony', 'android']);
 
 export function platformInfo() {
@@ -161,6 +184,23 @@ export function repairNative({ log = () => {}, info = platformInfo() } = {}) {
   return { ok: missing.length === 0, steps, missing };
 }
 
+// ---------- 截图能力子进程探测 ----------
+// Linux 下原生截图库可能在 Rust 层直接 abort（panic = abort），JS 无法捕获。
+// 把首次 Monitor.all() + scaleFactor() 放到独立子进程里试跑，崩了只死子进程，
+// 主进程据此降级运行，不会再出现整程序 Aborted (core dumped)。
+function probeCapture() {
+  const r = spawnSync(process.execPath, [__filename, '--probe-capture'], {
+    cwd: ROOT, encoding: 'utf8', timeout: 20000, windowsHide: true,
+    env: { ...process.env, RF_NATIVE_RESPAWNED: '1' }
+  });
+  return {
+    ok: r.status === 0,
+    status: r.status,
+    signal: r.signal || '',
+    stderr: String(r.stderr || '').trim()
+  };
+}
+
 // ---------- 加载 ----------
 async function attempt(res) {
   const errs = [];
@@ -276,6 +316,21 @@ export async function loadNative(opts = {}) {
   if (!res.ok && !res.needRespawn) {
     res.hints.push('手动修复：请在本程序目录（不要在 WSL 里）打开 cmd 或 PowerShell 执行 npm install；仍不行就删掉 node_modules 与 package-lock.json 后重新 npm install。');
   }
+  // Linux 上做一次真实截图探测，隔离 Rust 层的不可捕获 abort
+  if (res.captureOk && info.os === 'linux' && opts.probe !== false) {
+    const p = probeCapture();
+    if (!p.ok) {
+      res.captureOk = false;
+      res.ok = res.captureOk && res.inputOk;
+      res.Monitor = null;
+      res.problems.push({
+        module: 'node-screenshots',
+        why: 'Linux 图形会话截图探测失败（原生层崩溃）',
+        detail: p.stderr.slice(-300) || `status=${p.status} signal=${p.signal}`
+      });
+      res.hints.unshift('屏幕采集不可用：当前 Linux/WSL 图形会话不支持原生截图（已尝试强制 X11/XWayland）。若需要被控画面，建议在 Windows 侧双击 start-fleet.bat 运行。');
+    }
+  }
   res.message = summarize(res);
   return res;
 }
@@ -300,8 +355,25 @@ export function respawnAndWait(extraEnv = {}) {
   });
 }
 
+// 截图探测子进程入口：只做一次真实枚举 + scaleFactor 调用，崩溃不影响主进程
+if (process.argv.includes('--probe-capture')) {
+  try {
+    const m = await import('node-screenshots');
+    const all = await m.Monitor.all();
+    if (!all || !all.length) process.exit(2);
+    for (const mon of all) {
+      Number(mon.width()); Number(mon.height()); Number(mon.scaleFactor());
+    }
+    process.exit(0);
+  } catch (err) {
+    console.error('[RF] capture probe:', err.message || err);
+    process.exit(1);
+  }
+}
+
 // 直接运行本文件 = 启动前自检：node fleet/native.js
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  if (wslX11Forced) console.log('[RF] 检测到 WSL，已强制使用 X11 截图后端（XWayland）');
   const r = await loadNative({ log: m => console.log('[RF]', m) });
   for (const h of r.hints) console.log('[RF]', h);
   if (r.needRespawn) { console.log('[RF] 原生依赖已补装完成，重新启动本程序即可恢复正常。'); process.exit(0); }

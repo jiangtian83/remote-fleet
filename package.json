@@ -1,8 +1,8 @@
 {
   "name": "remote-fleet",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "private": true,
-  "description": "Remote Fleet peer-v13: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, no session needed), one-code read-only disk sharing, native-dependency self-healing (auto-repairs node_modules installed under WSL/other platforms)",
+  "description": "Remote Fleet peer-v14: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, no session needed), one-code read-only disk sharing, native-dependency self-healing and WSL/XWayland compatibility",
   "type": "module",
   "scripts": {
     "server": "node server/index.js",
