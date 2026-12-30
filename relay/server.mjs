@@ -59,7 +59,7 @@ function buildRelaySnapshot() {
 }
 
 function handleRelaySocket(ws, nodeId) {
-  const client = { ws, nodeId, self: null, alive: true, goneAt: 0 };
+  const client = { ws, nodeId, self: null, alive: true, goneAt: 0, senders: new Map(), bpSenders: new Set() };
   ws.on('message', raw => {
     let m; try { m = JSON.parse(raw.toString('utf8')); } catch { return; }
     if (!m || typeof m.type !== 'string') return;
@@ -86,6 +86,7 @@ function handleRelaySocket(ws, nodeId) {
           break;
         }
         rawSend(target.ws, { type: 'relay_from', from: nodeId, payload: m.payload });
+        if (target.senders) { target.senders.set(nodeId, Date.now()); if (target.senders.size > 16) { const now = Date.now(); for (const [k, t] of target.senders) if (now - t > 4000) target.senders.delete(k); } }
         break;
       }
       case 'ping': rawSend(ws, { type: 'pong' }); break;
@@ -95,6 +96,7 @@ function handleRelaySocket(ws, nodeId) {
     if (hubClients.get(nodeId) !== client) return;
     client.goneAt = Date.now();
     client.ws = null;
+    client.bpSenders?.clear?.();
     log(`暂离 ${nodeId.slice(0, 8)}（目录保留 ${Math.round(GRACE_MS / 1000)} 秒）`);
   });
   ws.on('error', () => {});
@@ -130,6 +132,33 @@ server.on('upgrade', (req, socket, head) => {
   if (!nodeId || req.url !== '/relay') { socket.destroy(); return; }
   wss.handleUpgrade(req, socket, head, ws => handleRelaySocket(ws, nodeId));
 });
+
+// 中继出口背压：只有中继能看见「中继→接收端」的排队；定期把每个节点出口的 bufferedAmount
+// 回报给最近给它发过数据的对端，对端据此暂停出帧/降档，避免帧在中继上无限堆积（点击后画面延迟数秒）。
+const BP_TICK_MS = 80;
+const BP_HIGH = 8 * 1024;
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, c] of hubClients) {
+    if (!c.ws || c.ws.readyState !== WebSocket.OPEN) { c.bpSenders?.clear?.(); continue; }
+    const buf = c.ws.bufferedAmount || 0;
+    if (buf > BP_HIGH) {
+      for (const [sid, ts] of c.senders || []) {
+        if (now - ts > 4000) { c.senders.delete(sid); continue; }
+        const s = hubClients.get(sid);
+        if (!s || !s.ws || s.ws.readyState !== WebSocket.OPEN || s.goneAt) continue;
+        rawSend(s.ws, { type: 'relay_bp', to: id, buffered: buf });
+        c.bpSenders?.add(sid);
+      }
+    } else if (c.bpSenders && c.bpSenders.size) {
+      for (const sid of c.bpSenders) {
+        const s = hubClients.get(sid);
+        if (s && s.ws && s.ws.readyState === WebSocket.OPEN) rawSend(s.ws, { type: 'relay_bp', to: id, buffered: 0 });
+      }
+      c.bpSenders.clear();
+    }
+  }
+}, BP_TICK_MS).unref();
 
 setInterval(() => {
   const now = Date.now();

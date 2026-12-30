@@ -3,8 +3,10 @@
 // 目录稳定不闪烁、瞬断重连后恢复、删除手动中继后不再自动重连。
 import fs from 'node:fs';
 import path from 'node:path';
+import tls from 'node:tls';
 import { spawn } from 'node:child_process';
 import { WebSocket } from 'ws';
+import { loadIdentity } from '../fleet/identity.js';
 
 const ROOT = path.resolve('.tmp-relay-smoke');
 fs.rmSync(ROOT, { recursive: true, force: true });
@@ -114,6 +116,42 @@ function openConsole(inst) {
   });
 }
 
+// 原始中继协议连接：不用 fleet 客户端，直接测中继自身的 relay_bp（出口背压）回报
+function rawRelayClient(name) {
+  return new Promise((resolve, reject) => {
+    const identity = loadIdentity({}, () => {});
+    const sock = tls.connect({ host: '127.0.0.1', port: RELAY_PORT, servername: 'rf.local', rejectUnauthorized: false, key: identity.privateKeyPem, cert: identity.certPem });
+    const ws = new WebSocket(`wss://127.0.0.1:${RELAY_PORT}/relay`, { createConnection: () => sock, perMessageDeflate: false });
+    const msgs = [];
+    const waiters = [];
+    const client = {
+      ws, identity, msgs,
+      send(obj) { ws.send(JSON.stringify(obj)); },
+      waitFor(pred, timeout = 8000) {
+        const hit = msgs.find(pred);
+        if (hit) return Promise.resolve(hit);
+        return new Promise((res, rej) => {
+          const w = { pred, res, timer: setTimeout(() => { waiters.splice(waiters.indexOf(w), 1); rej(new Error(`timeout ${name} raw wait`)); }, timeout) };
+          waiters.push(w);
+        });
+      }
+    };
+    ws.on('message', raw => {
+      let m; try { m = JSON.parse(raw.toString('utf8')); } catch { return; }
+      msgs.push(m);
+      for (const w of [...waiters]) if (w.pred(m)) { waiters.splice(waiters.indexOf(w), 1); clearTimeout(w.timer); w.res(m); }
+    });
+    ws.on('error', reject);
+    ws.on('open', () => {
+      client.send({
+        type: 'relay_hello', deviceId: identity.deviceId, entries: [],
+        self: { id: identity.deviceId, name, os: process.platform, arch: process.arch, screen: { width: 0, height: 0 }, version: 'peer-v21', proto: 1, state: 'idle', addrs: [] }
+      });
+      client.waitFor(m => m.type === 'relay_ready', 6000).then(() => resolve(client), reject);
+    });
+  });
+}
+
 try {
   console.log('== 独立中继：目录范围、稳定性与重连 ==');
   await startRelay();
@@ -205,6 +243,25 @@ try {
   ok('删除中继地址后断开中继且不再自动连回', !!gone);
   const selfA2 = await apiSelf(A);
   ok('设置里的手动列表同步清空', Array.isArray(selfA2.manualPeers) && selfA2.manualPeers.length === 0, JSON.stringify(selfA2.manualPeers));
+
+  // 中继出口背压（relay_bp）：接收端读得慢时，中继应把「中继→接收端」的排队字节回报给发送端，排空后再回报 0。
+  // 发送端据此丢帧/降档，才不会出现「点击后画面延迟 5 秒」。
+  console.log('== 中继出口背压（relay_bp） ==');
+  const RX = await rawRelayClient('rawX');
+  const TX = await rawRelayClient('rawY');
+  RX.ws._socket.pause(); // 模拟接收端读得慢：暂停 TCP 读取，让中继出口排队
+  const big = 'A'.repeat(180 * 1024);
+  for (let i = 0; i < 40; i++) {
+    TX.send({ type: 'relay_to', to: RX.identity.deviceId, payload: { t: 'e', n: i + 1, c: big } });
+    await sleep(8);
+  }
+  const congested = await TX.waitFor(m => m.type === 'relay_bp' && m.to === RX.identity.deviceId && m.buffered > 0, 8000).catch(() => null);
+  ok('接收端读得慢时，中继向发送端回报出口排队字节（背压）', !!congested && congested.buffered > 0, congested ? `buffered=${Math.round(congested.buffered / 1024)}KB` : '未收到 relay_bp');
+  RX.ws._socket.resume();
+  const drained = await TX.waitFor(m => m.type === 'relay_bp' && m.to === RX.identity.deviceId && m.buffered === 0, 12000).catch(() => null);
+  ok('接收端恢复读取后，中继回报排队已排空（buffered=0）', !!drained);
+  try { RX.ws.close(); } catch {}
+  try { TX.ws.close(); } catch {}
 } catch (err) {
   fail++;
   console.error('\n[RELAY SMOKE ABORT]', err && err.stack || err);

@@ -30,7 +30,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v20';
+const VERSION = 'peer-v21';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -93,6 +93,20 @@ const LEVELS = Object.freeze([
   { level: 2, name: '高清', width: 1600, fps: 15, jpeg: 72, chroma: '4:2:0' },
   { level: 3, name: '超清', width: 0, fps: 18, jpeg: 76, chroma: '4:2:0' }
 ]);
+// 经云端中继时的画质档位：公网中继出口通常只有几 Mbps，比局域网直连再收一档，
+// 让单帧尽量控制在几十 KB 以内；再配合中继背压（relay_bp）把「中继→接收端」的排队压在一两帧以内，
+// 否则帧会在中继上越堆越多，点击后画面要好几秒才更新。
+const RELAY_LEVELS = Object.freeze([
+  { width: 800, fps: 5, jpeg: 42, chroma: '4:2:0' },   // 省流（中继）
+  { width: 1024, fps: 8, jpeg: 48, chroma: '4:2:0' },  // 标清（中继）
+  { width: 1280, fps: 10, jpeg: 55, chroma: '4:2:0' }, // 高清（中继）
+  { width: 1600, fps: 12, jpeg: 60, chroma: '4:2:0' }  // 超清（中继）
+]);
+function renderProfile(r = render) {
+  const lvl = LEVELS[r.level] || LEVELS[0];
+  if (state.control?.path !== 'relay') return lvl;
+  return { ...lvl, ...RELAY_LEVELS[r.level] };
+}
 
 function log(...args) {
   const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
@@ -283,9 +297,10 @@ function prefetchNext(monitor, display) {
   } catch {}
 }
 function frameStats() {
+  const prof = renderProfile();
   return {
-    level: render.level, name: LEVELS[render.level].name, auto: render.auto, lockMax: render.lockMax,
-    fps: Math.round(Math.max(0.5, render.fpsScale) * LEVELS[render.level].fps * 10) / 10,
+    level: render.level, name: prof.name, auto: render.auto, lockMax: render.lockMax,
+    fps: Math.round(Math.max(0.5, render.fpsScale) * prof.fps * 10) / 10,
     fpsReal: Math.round(capStats.fpsEma * 10) / 10,
     kbps: Math.round(capStats.kbpsEma), dropped: capStats.drops,
     encodeMs: Math.round(capStats.encodeMs), captureMs: Math.round(capStats.captureMs),
@@ -304,14 +319,19 @@ async function captureFrame(gen) {
   let rescheduled = false;
   try {
     const r = render;
-    const lvl = LEVELS[r.level];
+    const lvl = renderProfile(r);
     const fps = Math.max(1, Math.round(lvl.fps * Math.max(0.5, r.fpsScale)));
     const interval = 1000 / fps;
+    const relayPath = state.control?.path === 'relay';
     const preBuffered = linkBuffered(conn.link);
-    if (preBuffered > 600 * 1024) {
+    // 经中继时：中继→接收端的出口队列一旦超过约一帧就停止抓新帧（中继 bp 已包含那段排队），
+    // 等排队排空再抓最新画面，旧帧直接丢弃，避免点击后画面延迟累积到秒级。
+    const queueLimit = relayPath ? 48 * 1024 : 600 * 1024;
+    if (preBuffered > queueLimit) {
       capStats.drops++;
+      capStats.fpsEma *= 0.85;
       maybeAdapt(nowMs(), { skipped: true, buffered: preBuffered });
-      nextDelay = Math.max(10, interval);
+      nextDelay = relayPath ? 60 : Math.max(10, interval);
     } else {
       const tCap = nowMs();
       const monitor = await getMonitor(r.display);
@@ -379,7 +399,7 @@ function maybeAdapt(now, m) {
   if (!render.auto || render.lockMax) return;
   const buffered = m.buffered !== undefined ? m.buffered : linkBuffered(state.control?.conn?.link);
   const relayPath = state.control?.path === 'relay';
-  const lvl = LEVELS[render.level];
+  const lvl = renderProfile();
   const targetFps = Math.max(1, lvl.fps * Math.max(0.5, render.fpsScale));
   if (now < capStats.cooldownUntil) return;
   if (m.skipped) {
@@ -390,9 +410,9 @@ function maybeAdapt(now, m) {
   // 只用本机可测的信号：发送积压（真拥塞）+ 实际出帧率是否跟得上当前档位
   // （旧版用跨机时钟算 ackRtt，两台电脑时钟有偏差就会被误判为弱网，一路降档到 1fps 且恢复不了）
   const behind = capStats.frames >= 4 && capStats.fpsEma > 0 && capStats.fpsEma < targetFps * (relayPath ? 0.7 : 0.58);
-  // 中继跨公网带宽有限：积压阈值更保守，自动档最高只升到“标清”（用户手动锁定最高档除外）
-  const slow = buffered > (relayPath ? 128 * 1024 : 320 * 1024) || behind;
-  const good = buffered < (relayPath ? 48 * 1024 : 96 * 1024) && capStats.fpsEma >= targetFps * 0.78;
+  // 中继跨公网带宽有限：排队阈值低到约一帧，自动档最高只升到“标清”（用户手动锁定最高档除外）
+  const slow = buffered > (relayPath ? 40 * 1024 : 320 * 1024) || behind;
+  const good = buffered < (relayPath ? 8 * 1024 : 96 * 1024) && capStats.fpsEma >= targetFps * 0.78;
   if (process.env.RF_DEBUG_ADAPT) log(`adapt L${render.level} slow=${slow} good=${good} buf=${Math.round(buffered / 1024)}KB fps=${capStats.fpsEma.toFixed(1)}/${targetFps.toFixed(1)} enc=${Math.round(capStats.encodeMs)}ms cap=${Math.round(capStats.captureMs)}ms bytes=${Math.round(m.bytes / 1024)}KB relay=${relayPath}`);
   if (slow) {
     capStats.stableSince = 0;
@@ -406,7 +426,7 @@ function maybeAdapt(now, m) {
   capStats.slowStreak = 0;
   if (!good) { capStats.stableSince = 0; return; }
   if (!capStats.stableSince) { capStats.stableSince = now; return; }
-  if (now - capStats.stableSince < 4000) return;
+  if (now - capStats.stableSince < (relayPath ? 6000 : 4000)) return;
   capStats.stableSince = now;
   const maxLevel = relayPath ? Math.min(1, LEVELS.length - 1) : LEVELS.length - 1;
   if (render.fpsScale < 1) {
@@ -428,7 +448,7 @@ function stepDown(now, why) {
     log(`自适应降档 → ${LEVELS[render.level].name}（${why}）`);
   } else if (render.fpsScale > 0.5) {
     applyRenderConfig({ fpsScale: Math.max(0.5, +(render.fpsScale - 0.25).toFixed(2)) });
-    log(`自适应降帧 → ${Math.round(LEVELS[0].fps * render.fpsScale)}fps（${why}）`);
+    log(`自适应降帧 → ${Math.round(renderProfile().fps * render.fpsScale)}fps（${why}）`);
   }
 }
 function applyRenderConfig(msg) {
@@ -1267,7 +1287,9 @@ const consoleClients = new Set();
 function sendConsole(obj) {
   if (!consoleClients.size) return;
   const data = JSON.stringify(obj);
-  for (const c of consoleClients) if (c.readyState === 1 && c.bufferedAmount < 4 * 1024 * 1024) { try { c.send(data); } catch {} }
+  // 画面帧是「最新覆盖旧帧」语义：浏览器来不及收时干脆跳过，只发最新画面，避免本机也堆出延迟
+  const lim = obj.type === 'frame' ? 256 * 1024 : 4 * 1024 * 1024;
+  for (const c of consoleClients) if (c.readyState === 1 && c.bufferedAmount < lim) { try { c.send(data); } catch {} }
 }
 function toastConsole(message, err = false) { sendConsole({ type: 'toast', message, err }); }
 function closeConsoleTabs(reason = 'replaced') {
@@ -1768,7 +1790,14 @@ function makeRelayLink(conn, remoteId, sid, channel) {
       const cb = link.onClose; link.onClose = null;
       if (cb) cb();
     },
-    pendingBytes() { return conn.ws && typeof conn.ws.bufferedAmount === 'number' ? conn.ws.bufferedAmount : 0; }
+    // 发送积压 = 本机→中继 的队列 与 中继→对端 的出口队列（由中继 relay_bp 回报）取大者；
+    // 只看到自己到中继的 bufferedAmount 会漏掉中继→接收端的排队，导致帧在中继上越堆越多、延迟数秒。
+    pendingBytes() {
+      const own = conn.ws && typeof conn.ws.bufferedAmount === 'number' ? conn.ws.bufferedAmount : 0;
+      const p = conn.bp && conn.bp.get(remoteId);
+      const remote = p && nowMs() - p.at < 1500 ? p.bytes : 0;
+      return Math.max(own, remote);
+    }
   };
   if (!conn.links) conn.links = new Set();
   conn.links.add(link);
@@ -1779,11 +1808,11 @@ function makeRelayLink(conn, remoteId, sid, channel) {
 // 中继目录只收录「真正接入本中继的客户端」，不再把客户端的局域网邻居一起广播出去
 // （那些邻居并没有接入中继，既连不上，也会在不同网段的设备列表里忽隐忽现）。
 // 客户端断线后目录保留 20 秒：网络抖动重连时不至于让所有人的列表闪一下。
-const hubClients = new Map(); // nodeId → { ws, nodeId, self, goneAt }
+const hubClients = new Map(); // nodeId → { ws, nodeId, self, goneAt, senders, bpSenders }
 const HUB_CLIENT_GRACE_MS = 20000;
 function handleRelaySocket(ws, nodeId) {
   if (!cfg.relay) { rawSend(ws, { type: 'relay_err', fatal: true, error: '该节点未开启中继' }); try { ws.close(4004, 'relay disabled'); } catch {} return; }
-  const client = { ws, nodeId, self: null, goneAt: 0 };
+  const client = { ws, nodeId, self: null, goneAt: 0, senders: new Map(), bpSenders: new Set() };
   ws.on('message', raw => {
     let m; try { m = JSON.parse(raw.toString('utf8')); } catch { return; }
     if (!m || typeof m.type !== 'string') return;
@@ -1805,6 +1834,7 @@ function handleRelaySocket(ws, nodeId) {
         const target = hubClients.get(String(m.to || ''));
         if (!target || target.goneAt || !target.ws || target.ws.readyState !== WebSocket.OPEN) { rawSend(ws, { type: 'relay_err', nonce: m.nonce, error: 'offline' }); break; }
         rawSend(target.ws, { type: 'relay_from', from: nodeId, payload: m.payload });
+        if (target.senders) { target.senders.set(nodeId, nowMs()); if (target.senders.size > 16) for (const [k, t] of target.senders) if (nowMs() - t > 4000) target.senders.delete(k); }
         break;
       }
       case 'ping': rawSend(ws, { type: 'pong' }); break;
@@ -1814,6 +1844,7 @@ function handleRelaySocket(ws, nodeId) {
     if (hubClients.get(nodeId) !== client) return;
     client.goneAt = nowMs();
     client.ws = null;
+    client.bpSenders?.clear?.();
   };
   ws.on('close', drop);
   ws.on('error', () => {});
@@ -1846,6 +1877,34 @@ setInterval(() => {
     if (c.ws && c.ws.readyState === WebSocket.OPEN && c.ws.bufferedAmount < 512 * 1024) { try { c.ws.send(data); } catch {} }
   }
 }, 1500).unref();
+// 中继出口背压：只有中继能看见「中继→接收端」的排队；定期把每个节点出口的 bufferedAmount
+// 回报给最近给它发过数据的对端，对端据此暂停出帧/降档，避免帧在中继上无限堆积（点击后画面延迟数秒）。
+const HUB_BP_TICK_MS = 80;
+const HUB_BP_HIGH = 8 * 1024;
+function hubBackpressureTick() {
+  if (!cfg.relay || !hubClients.size) return;
+  const now = nowMs();
+  for (const [id, c] of hubClients) {
+    if (!c.ws || c.ws.readyState !== WebSocket.OPEN) { c.bpSenders?.clear?.(); continue; }
+    const buf = c.ws.bufferedAmount || 0;
+    if (buf > HUB_BP_HIGH) {
+      for (const [sid, ts] of c.senders || []) {
+        if (now - ts > 4000) { c.senders.delete(sid); continue; }
+        const s = hubClients.get(sid);
+        if (!s || !s.ws || s.ws.readyState !== WebSocket.OPEN || s.goneAt) continue;
+        rawSend(s.ws, { type: 'relay_bp', to: id, buffered: buf });
+        c.bpSenders.add(sid);
+      }
+    } else if (c.bpSenders && c.bpSenders.size) {
+      for (const sid of c.bpSenders) {
+        const s = hubClients.get(sid);
+        if (s && s.ws && s.ws.readyState === WebSocket.OPEN) rawSend(s.ws, { type: 'relay_bp', to: id, buffered: 0 });
+      }
+      c.bpSenders.clear();
+    }
+  }
+}
+setInterval(hubBackpressureTick, HUB_BP_TICK_MS).unref();
 function closeHubClients() {
   for (const c of hubClients.values()) { try { if (c.ws) { rawSend(c.ws, { type: 'relay_err', fatal: true, error: '中继已关闭' }); c.ws.close(4004, 'relay disabled'); } } catch {} }
   hubClients.clear();
@@ -1977,7 +2036,7 @@ function ensureRelayConn(hubId) {
   if (relayDialing.has(hubId)) return relayDialing.get(hubId);
   const p = (async () => {
     const ws = await dialRelaySocket(hubId);
-    const conn = { hubId, ws, ready: false, pending: new Map(), links: new Set(), lastSeenAt: nowMs(), watchdog: null };
+    const conn = { hubId, ws, ready: false, pending: new Map(), links: new Set(), lastSeenAt: nowMs(), watchdog: null, bp: new Map() };
     await new Promise((resolve, reject) => {
       let done = false;
       const timer = setTimeout(() => { if (!done) { done = true; reject(new Error('中继握手超时')); } }, 4000);
@@ -2015,6 +2074,7 @@ function ensureRelayConn(hubId) {
 }
 function handleRelayConnClosed(conn) {
   if (conn.watchdog) { clearInterval(conn.watchdog); conn.watchdog = null; }
+  conn.bp?.clear();
   if (relayPool.get(conn.hubId) === conn) relayPool.delete(conn.hubId);
   if (!relayPool.size) state.selfHubHint = '';
   for (const p of conn.pending.values()) { clearTimeout(p.timer); p.reject(new Error('中继连接中断')); }
@@ -2027,6 +2087,11 @@ function onRelayConnMessage(conn, m) {
     case 'relay_ready':
     case 'dir': handleDirectory(m.entries, conn.hubId); return;
     case 'relay_from': handleRelayFrom(conn, String(m.from || ''), m.payload); return;
+    case 'relay_bp': {
+      // 中继回报：发往 to 的数据在中继出口还排着 buffered 字节（0 = 已排空）
+      if (conn.bp) conn.bp.set(String(m.to || ''), { bytes: Math.max(0, Number(m.buffered) || 0), at: nowMs() });
+      return;
+    }
     case 'relay_err': {
       if (m.fatal) { log('中继提示: ' + (m.error || '不可用')); return; }
       const p = m.nonce && conn.pending.get(m.nonce);
