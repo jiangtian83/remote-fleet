@@ -1,8 +1,8 @@
 {
   "name": "remote-fleet",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "private": true,
-  "description": "Remote Fleet peer-v15: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, native CF_HDROP file paste works in WeChat), one-code read-only disk sharing, native-dependency self-healing and WSL/XWayland compatibility",
+  "description": "Remote Fleet peer-v16: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, native CF_HDROP file paste works in WeChat), one-code read-only disk sharing, no nested control (controller cannot be controlled), native-dependency self-healing and WSL/XWayland compatibility",
   "type": "module",
   "scripts": {
     "server": "node server/index.js",

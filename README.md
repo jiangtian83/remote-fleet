@@ -76,7 +76,9 @@ cd remote-fleet
 > 想手动修：在程序目录用 **cmd / PowerShell**（不是 WSL）执行 `npm install`；仍不行就删掉 `node_modules` 和 `package-lock.json` 再 `npm install`。也可以先跑自检：`node fleet/native.js`。
 > 另外 `node-screenshots` 要求 **Node.js ≥ 20**，版本过低时同样会给出提示。
 
-> **WSL 里也能启动了（peer-v14 起）**：WSLg 的 Wayland 合成器协议版本与 `xcap/libwayshot` 不兼容，会在启动时抛 `UnsupportedVersion` 并让 Rust 直接 abort（JS 捕获不到）。`start-fleet.sh` 与 `fleet/native.js` 会自动检测 WSL，清除 `WAYLAND_DISPLAY`、设 `XDG_SESSION_TYPE=x11`，强制使用 WSLg 自带的 XWayland（X11）后端；同时首次截图探测在独立子进程里进行，即使图形会话不兼容也不会再整程序崩溃，而会降级运行并在控制台给出提示。要获得最完整的被控体验（含键鼠注入），仍推荐在 Windows 侧双击 `start-fleet.bat`。
+> **WSL 里也能启动了（peer-v14 起）**：WSLg 的 Wayland 合成器协议版本与 `xcap/libwayshot` 不兼容，会在启动时抛 `UnsupportedVersion` 并让 Rust 直接 abort（JS 捕获不到）。`start-fleet.sh` 与 `fleet/native.js` 会自动检测 WSL，清除 `WAYLAND_DISPLAY`、设 `XDG_SESSION_TYPE=x11`，强制使用 WSLg 自带的 XWayland（X11）后端；同时首次截图探测在独立子进程里进行，即使图形会话不兼容也不会再整程序崩溃，而会降级运行并在控制台给出提示。peer-v16 起未安装 `xclip`/`xsel` 时不再每秒刷「读取剪贴板失败」，加了向 Windows 宿主网关定向单播与 UDP 回包以改善 WSL2 设备发现，单个显示器的 `EDID not supported` 也不再导致显示器列表丢失。要获得最完整的被控体验（含键鼠注入），仍推荐在 Windows 侧双击 `start-fleet.bat`。
+
+> **防套娃控制（peer-v16 起）**：一台机器只要处于「被控中」或「中控中（正在控制别人）」，就不允许第三方再接管它，对方会看到「排队中」及排位；当前会话结束后队列自动推进。
 
 ### 3) 配对（只做一次）
 

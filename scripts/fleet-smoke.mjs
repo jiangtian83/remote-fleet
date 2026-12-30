@@ -276,6 +276,22 @@ try {
     ok('前一位释放后队列自动推进，C 取得控制权', granted.status === 'connected' && (await apiSelf(B)).controlled?.name === 'C');
     await releaseVia(cC, selfB.deviceId);
   }
+  // 中控机互斥：A 正在控制 B 时不允许 C 接管 A（防套娃），A 释放后队列自动推进
+  m = await connectVia(cA, selfB.deviceId, {});
+  ok('A 先接管 B（中控机互斥测试准备）', m.status === 'connected');
+  ok('A 处于 controlling 状态', (await apiSelf(A)).state === 'controlling');
+  {
+    const cur = cC.cursor();
+    cC.cmd('connect', { peerId: selfA.deviceId, code: selfA.code });
+    const q = await cC.waitAfter(cur, x => x.type === 'session' && x.status === 'queued', 8000, 'queued on controller');
+    ok('中控机正在控制别人时，第三方接管请求显示排队中', q.status === 'queued' && q.queuePos === 1, `status=${q.status} pos=${q.queuePos}`);
+    ok('A 没有被反向接管（仍是 controlling）', (await apiSelf(A)).state === 'controlling' && !(await apiSelf(A)).controlled);
+    const curA = cA.cursor();
+    cA.cmd('release', {});
+    const granted = await cC.waitAfter(cur, x => x.type === 'session' && x.status === 'connected' && x.claimed, 10000, 'granted after controller release');
+    ok('中控机释放后排队自动推进，C 接管 A', granted.status === 'connected' && (await apiSelf(A)).controlled?.name === 'C');
+    await releaseVia(cC, selfA.deviceId);
+  }
   // 被控端踢出
   m = await connectVia(cA, selfB.deviceId, {});
   {

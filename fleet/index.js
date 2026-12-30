@@ -9,10 +9,10 @@ import https from 'node:https';
 import tls from 'node:tls';
 import dgram from 'node:dgram';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { loadNative, respawnAndWait } from './native.js';
+import { loadNative, respawnAndWait, isWsl } from './native.js';
 import { createMacPointer } from '../agent/pointer-mac.js';
 import {
   loadIdentity, idFromCert, generateEphemeral, importSpki,
@@ -30,7 +30,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v15';
+const VERSION = 'peer-v16';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -185,13 +185,15 @@ async function listMonitors() {
   try {
     if (!Monitor) throw nativeError('屏幕采集');
     const all = await Monitor.all();
+    // 单个字段（如 WSL/XWayland 下 scaleFactor 抛 "EDID not supported"）失败不能让整个显示器列表丢失
+    const safe = (fn, dflt) => { try { return typeof fn === 'function' ? fn() : dflt; } catch { return dflt; } };
     state.monitors = all.map((m, i) => ({
-      index: i, id: Number(typeof m.id === 'function' ? m.id() : i),
-      name: String(typeof m.name === 'function' ? m.name() : `显示器 ${i + 1}`),
-      width: Number(m.width()), height: Number(m.height()),
-      primary: !!(typeof m.isPrimary === 'function' && m.isPrimary()),
-      builtin: !!(typeof m.isBuiltin === 'function' && m.isBuiltin()),
-      scale: Number(typeof m.scaleFactor === 'function' ? m.scaleFactor() : 1) || 1
+      index: i, id: Number(safe(() => m.id(), i)),
+      name: String(safe(() => m.name(), `显示器 ${i + 1}`)),
+      width: Number(safe(() => m.width(), 0)), height: Number(safe(() => m.height(), 0)),
+      primary: !!safe(() => m.isPrimary(), i === 0),
+      builtin: !!safe(() => m.isBuiltin(), false),
+      scale: Number(safe(() => m.scaleFactor(), 1)) || 1
     }));
   } catch (err) { console.error('[fleet] monitors:', err.message); }
   return state.monitors;
@@ -627,6 +629,19 @@ function setClipboardViaHelper(text) {
 }
 if (process.platform === 'win32') { try { clipHelper = spawnClipHelper(); } catch {} }
 
+// Linux/WSL 剪贴板工具探测：缺 xclip/xsel 时静默降级，不让 650ms 轮询刷屏
+let linuxClipTool = null;
+let linuxClipWarned = false;
+function linuxClipboardTool() {
+  if (linuxClipTool !== null) return linuxClipTool;
+  const has = cmd => { try { return spawnSync('sh', ['-c', `command -v ${cmd}`], { stdio: 'ignore' }).status === 0; } catch { return false; } };
+  linuxClipTool = has('xclip') ? 'xclip' : has('xsel') ? 'xsel' : '';
+  if (!linuxClipTool && !linuxClipWarned) {
+    linuxClipWarned = true;
+    log('未检测到 xclip / xsel，Linux 剪贴板同步不可用（可安装：sudo apt install xclip）');
+  }
+  return linuxClipTool;
+}
 async function setClipboardText(text) {
   if (process.platform === 'darwin') return runCmd('pbcopy', [], text);
   if (process.platform === 'win32') {
@@ -636,14 +651,16 @@ async function setClipboardText(text) {
     const enc = Buffer.from(script, 'utf16le').toString('base64');
     return runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc]);
   }
-  try { await runCmd('xclip', ['-selection', 'clipboard'], text); }
-  catch { await runCmd('xsel', ['--clipboard', '--input'], text); }
+  const tool = linuxClipboardTool();
+  if (!tool) throw new Error('未安装 xclip / xsel，Linux 剪贴板不可用');
+  await runCmd(tool, tool === 'xclip' ? ['-selection', 'clipboard'] : ['--clipboard', '--input'], text);
 }
 async function getClipboardText() {
   if (process.platform === 'darwin') return runCmdOut('pbpaste', []);
   if (process.platform === 'win32') return runCmdOut('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from("[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw", 'utf16le').toString('base64')]);
-  try { return await runCmdOut('xclip', ['-selection', 'clipboard', '-o']); }
-  catch { return await runCmdOut('xsel', ['--clipboard', '--output']); }
+  const tool = linuxClipboardTool();
+  if (!tool) return '';
+  return runCmdOut(tool, tool === 'xclip' ? ['-selection', 'clipboard', '-o'] : ['--clipboard', '--output']);
 }
 async function pasteFromClipboard() {
   const mod = process.platform === 'darwin' ? Key.LeftSuper : Key.LeftControl;
@@ -999,25 +1016,35 @@ async function macWriteClipboard(p) {
   }
 }
 async function linuxReadClipboard() {
-  try {
-    const uris = await runCmdOut('xclip', ['-selection', 'clipboard', '-t', 'text/uri-list', '-o']);
-    const paths = String(uris || '').split(/\r?\n/).filter(l => l.startsWith('file://')).map(l => { try { return decodeURIComponent(l.replace(/^file:\/\//, '')); } catch { return ''; } }).filter(Boolean);
-    if (paths.length) { const r = filesFromPaths(paths); if (r.kind !== 'none') return r; }
-  } catch {}
-  const t = await getClipboardText();
-  return t ? { kind: 'text', text: t } : { kind: 'none' };
+  const tool = linuxClipboardTool();
+  if (!tool) return { kind: 'none' };
+  if (tool === 'xclip') {
+    try {
+      const uris = await runCmdOut('xclip', ['-selection', 'clipboard', '-t', 'text/uri-list', '-o']);
+      const paths = String(uris || '').split(/\r?\n/).filter(l => l.startsWith('file://')).map(l => { try { return decodeURIComponent(l.replace(/^file:\/\//, '')); } catch { return ''; } }).filter(Boolean);
+      if (paths.length) { const r = filesFromPaths(paths); if (r.kind !== 'none') return r; }
+    } catch {}
+  }
+  try { const t = await getClipboardText(); return t ? { kind: 'text', text: t } : { kind: 'none' }; }
+  catch { return { kind: 'none' }; }
 }
 async function linuxWriteClipboard(p) {
+  const tool = linuxClipboardTool();
+  if (!tool) throw new Error('未安装 xclip / xsel，Linux 剪贴板不可用（可安装：sudo apt install xclip）');
   if (p.kind === 'image') {
     const tmp = path.join(os.tmpdir(), `rf-clip-${crypto.randomBytes(6).toString('hex')}.png`);
     fs.writeFileSync(tmp, Buffer.from(p.data, 'base64'));
-    try { await runCmd('xclip', ['-selection', 'clipboard', '-t', 'image/png', '-i', tmp]); }
+    try {
+      if (tool === 'xclip') await runCmd('xclip', ['-selection', 'clipboard', '-t', 'image/png', '-i', tmp]);
+      else await runCmd('xsel', ['--clipboard', '--input', '--mimetype', 'image/png', tmp]);
+    }
     finally { try { fs.unlinkSync(tmp); } catch {} }
     return;
   }
   if (p.kind === 'files') throw new Error('Linux 版暂不支持文件剪贴板，可改用文件上传');
 }
 
+let clipErrLogAt = 0;
 async function readLocalClipboard() {
   let p;
   try {
@@ -1025,7 +1052,8 @@ async function readLocalClipboard() {
     else if (process.platform === 'darwin') p = await macReadClipboard();
     else p = await linuxReadClipboard();
   } catch (err) {
-    log('读取剪贴板失败: ' + (err.message || err));
+    const msg = err.message || String(err);
+    if (nowMs() - clipErrLogAt > 15000) { clipErrLogAt = nowMs(); log('读取剪贴板失败: ' + msg); }
     p = { kind: 'none' };
   }
   const norm = normalizeClipPayload(p);
@@ -1094,6 +1122,7 @@ function startClipWatch(mode, onPayload) {
     child.on('exit', () => { if (clipWatch.child === child) clipWatch.child = null; });
     clipWatch.child = child;
   } else {
+    if (process.platform === 'linux' && !linuxClipboardTool()) { clipWatch.ready = true; return; }
     let primed = false;
     let polling = false;
     const poll = async () => {
@@ -1376,8 +1405,12 @@ function handleConnClose(conn) {
   if (qi >= 0) { state.queue.splice(qi, 1); broadcastQueue(); }
   if (state.control && state.control.conn === conn) endControl('link-closed');
 }
+function busyReasonName() {
+  return state.control?.name || (state.mode === 'controlling' ? state.controlling?.targetName : '') || '';
+}
 function broadcastQueue() {
-  state.queue.forEach((c, i) => { if (!c.closed) c.send({ type: 'queue', position: i + 1, current: state.control?.name || '' }); });
+  const current = busyReasonName();
+  state.queue.forEach((c, i) => { if (!c.closed) c.send({ type: 'queue', position: i + 1, current }); });
 }
 // 跨机剪贴板直连（数据通道）：clip_put 写入本机系统剪贴板 / clip_get 读出本机系统剪贴板
 function handleClipLinkMessage(conn, msg) {
@@ -1494,10 +1527,12 @@ function handleConnMessage(conn, msg) {
 function handleClaim(conn, msg) {
   if (conn === state.control?.conn) return conn.send({ type: 'claim_ack', ok: true, viewOnly: state.control.viewOnly });
   if (conn.queued) return;
-  if (state.control) {
+  // 本机正在控制别人（state.mode === 'controlling'）时也不允许被接管，避免 A→B→C 套娃；
+  // 请求先排队，等本机结束控制后由 promoteQueue() 自动推进。
+  if (state.control || state.mode === 'controlling' || ctl.state !== 'idle') {
     state.queue.push(conn);
     conn.queued = true;
-    conn.send({ type: 'claim_ack', ok: false, queued: true, position: state.queue.length, current: state.control.name });
+    conn.send({ type: 'claim_ack', ok: false, queued: true, position: state.queue.length, current: busyReasonName() });
     broadcastQueue();
     log(`${conn.remoteName || conn.remoteId.slice(0, 8)} 请求接管：已排队（第 ${state.queue.length} 位）`);
     return;
@@ -2131,6 +2166,7 @@ function broadcastTargets() {
   return [...list];
 }
 let udp = null;
+const udpReplyAt = new Map();
 try {
   udp = dgram.createSocket({ type: 'udp4', reuseAddr: true });
   udp.on('error', err => log('UDP 错误（局域网发现不可用，可用手动添加或中继）:', err.message));
@@ -2138,6 +2174,11 @@ try {
     let msg = null;
     try { msg = JSON.parse(buf.toString('utf8')); } catch { return; }
     if (!msg || msg.t !== 'rf-beacon' || !msg.id || msg.id === cfg.deviceId) return;
+    // 单播回一个 beacon：WSL2 虚拟网卡收不到 Windows 侧的局域网广播，靠回包才能双向发现
+    if (nowMs() - (udpReplyAt.get(msg.id) || 0) > 3000) {
+      udpReplyAt.set(msg.id, nowMs());
+      try { udp.send(beaconPayload(), rinfo.port, rinfo.address, () => {}); } catch {}
+    }
     const prev = lanPeers.get(msg.id);
     lanPeers.set(msg.id, {
       id: String(msg.id), name: String(msg.name || msg.id), os: String(msg.os || ''), arch: String(msg.arch || ''),
@@ -2149,10 +2190,20 @@ try {
   });
   udp.bind(DISC_PORT, () => { try { udp.setBroadcast(true); } catch {} log(`局域网发现监听 UDP ${DISC_PORT}`); });
 } catch (err) { log('UDP 初始化失败:', err.message); udp = null; }
+let wslGateway = '';
+if (isWsl()) {
+  try {
+    const dns = fs.readFileSync('/etc/resolv.conf', 'utf8');
+    const m = dns.match(/nameserver\s+(\d+\.\d+\.\d+\.\d+)/);
+    if (m) wslGateway = m[1];
+  } catch {}
+}
 function sendBeacon() {
   if (!udp) return;
   const data = Buffer.from(beaconPayload(), 'utf8');
   for (const addr of broadcastTargets()) udp.send(data, DISC_PORT, addr, () => {});
+  // WSL2 广播出不去虚拟网卡，额外向 Windows 宿主网关单播
+  if (wslGateway) udp.send(data, DISC_PORT, wslGateway, () => {});
 }
 function cleanupLan() {
   const now = nowMs();
@@ -2566,6 +2617,7 @@ function finishController(reason, message, opts = {}) {
   ctl.clipAuto = cfg.clipAutoSync !== false; ctl.clipSync = ctl.clipAuto; ctl.clipPendingToast = null;
   stopCtlClipWatcher();
   endControllingMode();
+  if (!state.control) promoteQueue();
   if (wasActive) {
     sendConsole({ type: 'ended', reason, message: message || reasonText(reason), needCode: !!opts.needCode, peerId: peer?.id || '' });
   }
