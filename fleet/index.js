@@ -30,7 +30,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v14';
+const VERSION = 'peer-v15';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -863,13 +863,12 @@ if($j.kind -eq 'image'){
   try { $do.SetData('PNG', $false, (New-Object IO.MemoryStream(,$b))) } catch {}
   [System.Windows.Forms.Clipboard]::SetDataObject($do, $true)
 } elseif($j.kind -eq 'files'){
-  # 同时写入「文件列表」和「路径文本」：资源管理器/Finder 按文件粘贴；聊天输入框等只收文本的应用则粘贴出文件路径
+  # 只写 CF_HDROP（与资源管理器 Ctrl+C 复制文件一致）：
+  # 不能再写 CF_UNICODETEXT / CF_TEXT，否则微信等聊天窗口会优先粘贴路径文字而不是文件卡片
   $sc=New-Object System.Collections.Specialized.StringCollection
-  $txt=New-Object System.Collections.ArrayList
-  foreach($p in @($j.paths)){ [void]$sc.Add([string]$p); [void]$txt.Add([string]$p) }
+  foreach($p in @($j.paths)){ [void]$sc.Add([string]$p) }
   $do=New-Object System.Windows.Forms.DataObject
   $do.SetFileDropList($sc)
-  $do.SetText(($txt.ToArray() -join [Environment]::NewLine))
   [System.Windows.Forms.Clipboard]::SetDataObject($do, $true)
 } else {
   [System.Windows.Forms.Clipboard]::SetText([string]$j.text)

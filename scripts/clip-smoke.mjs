@@ -234,8 +234,14 @@ try {
     const dropped = await sysGetFiles();
     ok('被控端剪贴板文件引用列表已设置', dropped.length === 1 && dropped[0].includes(fname), dropped.join(' | '));
     if (isWin) {
-      const clipTxt = await psRun('[Console]::OutputEncoding=[Text.Encoding]::UTF8\nGet-Clipboard -Raw');
-      ok('被控端剪贴板同时带文件路径文本（只能粘贴文本的输入框也能拿到路径）', clipTxt.includes(fname), clipTxt.slice(0, 140));
+      // 回归保护：文件剪贴板不能同时写 CF_UNICODETEXT，否则微信等聊天窗口会贴出路径文字而不是文件卡片
+      let clipTxt = '';
+      try { clipTxt = await psRun('[Console]::OutputEncoding=[Text.Encoding]::UTF8\ntry { Get-Clipboard -Raw } catch {}'); } catch {}
+      ok('被控端剪贴板不含路径文本（微信等聊天窗口可粘贴为文件卡片）', !clipTxt.includes(fname), clipTxt.slice(0, 140) || '(无文本格式)');
+      const cs = '[DllImport("user32.dll")] public static extern uint EnumClipboardFormats(uint f); [DllImport("user32.dll")] public static extern bool OpenClipboard(IntPtr h); [DllImport("user32.dll")] public static extern bool CloseClipboard();';
+      const fmts = await psRun(`Add-Type -Namespace RFT -Name C -MemberDefinition '${cs}'; if(-not [RFT.C]::OpenClipboard([IntPtr]::Zero)){''}else{ $f=0; $l=@(); while(($f=[RFT.C]::EnumClipboardFormats($f)) -ne 0){ $l+=$f }; [void][RFT.C]::CloseClipboard(); $l -join ',' }`);
+      const arr = fmts.split(',').map(Number);
+      ok('被控端剪贴板为原生 CF_HDROP 且不含 CF_UNICODETEXT', arr.includes(15) && !arr.includes(13), fmts);
     }
     let saved = null;
     if (dropped[0]) { try { const b = fs.readFileSync(dropped[0]); saved = crypto.createHash('sha256').update(b).digest('hex'); } catch {} }
