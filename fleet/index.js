@@ -30,7 +30,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v17';
+const VERSION = 'peer-v18';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
