@@ -524,6 +524,25 @@ try {
     a3.c.close();
   }
 
+  console.log('== 11. 停止进程与控制台标签清理 ==');
+  {
+    const dInst = procs.get('D');
+    const c = await openConsole(dInst);
+    const cur = c.cursor();
+    const r = await fetch(`http://127.0.0.1:${dInst.consolePort}/api/quit`, { method: 'POST' }).then(x => x.json());
+    ok('POST /api/quit 返回成功', r && r.ok === true, r?.message || '');
+    const m = await c.waitAfter(cur, x => x.type === 'close_tab', 4000, 'close_tab');
+    ok('停止进程前向控制台广播 close_tab', m && m.reason === 'stopped', m?.reason || '');
+    c.close();
+    let exited = false;
+    for (let i = 0; i < 20; i++) {
+      await sleep(150);
+      try { await fetch(`http://127.0.0.1:${dInst.consolePort}/api/self`); }
+      catch { exited = true; break; }
+    }
+    ok('调用停止后本机进程退出、控制台端口关闭', exited);
+  }
+
   console.log(`\n===== 结果：${pass} 通过 / ${fail} 失败（${((Date.now() - t0) / 1000).toFixed(1)}s）=====`);
   if (fail) console.log('失败项：\n - ' + failures.join('\n - '));
 } catch (err) {

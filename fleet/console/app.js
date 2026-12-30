@@ -23,7 +23,7 @@ const els = {
   dropHint: $('dropHint'), uploadBar: $('uploadBar'), uploadFill: $('uploadFill'), uploadText: $('uploadText'),
   codeModal: $('codeModal'), codeTarget: $('codeTarget'), codeInput: $('codeInput'), codeCancel: $('codeCancel'), codeOk: $('codeOk'),
   toast: $('toast'),
-  tabDevices: $('tabDevices'), tabFiles: $('tabFiles'), navSettings: $('navSettings'),
+  tabDevices: $('tabDevices'), tabFiles: $('tabFiles'), navSettings: $('navSettings'), navQuit: $('navQuit'),
   settingsPanel: $('settingsPanel'), settingsBackdrop: $('settingsBackdrop'), settingsClose: $('settingsClose'),
   codeModalTitle: $('codeModalTitle'), codeModalDesc: $('codeModalDesc'),
   filesView: $('filesView'), fileShareChk: $('fileShareChk'), filesRefresh: $('filesRefresh'),
@@ -80,8 +80,44 @@ const REASON_TEXT = {
 };
 const STATE_TEXT = { idle: '空闲', controlled: '被控中', controlling: '操控中', offline: '离线' };
 
+// ---------- 单标签与停止进程 ----------
+const TAB_ID = (globalThis.crypto?.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random());
+let tabRetired = false;
+let bc = null;
+try {
+  bc = new BroadcastChannel('remote-fleet-console');
+  bc.onmessage = ev => {
+    const m = ev.data;
+    if (!m || m.id === TAB_ID) return;
+    if (m.type === 'hello' || m.type === 'close_tab') retireTab(m.reason || 'replaced');
+  };
+  bc.postMessage({ type: 'hello', id: TAB_ID, ts: Date.now() });
+} catch {}
+
+function showStoppedOverlay() {
+  tabRetired = true;
+  try { sock?.close(1000, 'stopped'); } catch {}
+  try { bc?.close(); } catch {}
+  document.title = 'Remote Fleet 已停止';
+  document.body.innerHTML = '<div style="min-height:100vh;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:12px;font-family:system-ui,sans-serif;color:#334155;background:#f8fafc"><div style="font-size:20px;font-weight:700">Remote Fleet 进程已停止</div><div style="font-size:13px;color:#64748b">远程控制、剪贴板互通与文件互读已断开；重新运行 start-fleet.bat / start-fleet.sh 可再次启动。</div></div>';
+}
+
+function retireTab(reason) {
+  if (tabRetired) return;
+  tabRetired = true;
+  try { sock?.close(1000, reason || 'replaced'); } catch {}
+  try { bc?.close(); } catch {}
+  try { window.close(); } catch {}
+  setTimeout(() => {
+    if (window.closed) return;
+    if (reason === 'stopped') { showStoppedOverlay(); return; }
+    try { location.replace('about:blank'); } catch {}
+  }, 250);
+}
+
 // ---------- 后端通道 ----------
 function connectBackend() {
+  if (tabRetired) return;
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const s = new WebSocket(`${proto}://${location.host}/console`);
   sock = s;
@@ -94,12 +130,14 @@ function connectBackend() {
   s.onclose = () => {
     if (sock !== s) return;
     sock = null;
-    setTimeout(connectBackend, 1200);
+    if (!tabRetired) setTimeout(connectBackend, 1200);
   };
   s.onerror = () => {};
 }
 
 function handleServerMessage(m) {
+  if (m.type === 'close_tab') { retireTab(m.reason || 'replaced'); return; }
+  if (m.type === 'refresh_tab') { try { window.focus(); } catch {} location.reload(); return; }
   switch (m.type) {
     case 'init':
       self = m.self; settings = m.settings || {}; peers = m.peers || []; controller = m.controller || controller;
@@ -1300,6 +1338,12 @@ function openSettings() {
 }
 function closeSettings() { els.settingsPanel.classList.add('hidden'); }
 els.navSettings.onclick = openSettings;
+els.navQuit.onclick = async () => {
+  if (!confirm('确定停止本机 Remote Fleet 进程吗？\n\n停止后远程控制、剪贴板互通与文件互读都会断开；重新运行 start-fleet.bat / start-fleet.sh 可再次启动。')) return;
+  els.navQuit.disabled = true;
+  try { await fetch('/api/quit', { method: 'POST', keepalive: true }); } catch {}
+  showStoppedOverlay();
+};
 els.settingsClose.onclick = closeSettings;
 els.settingsBackdrop.onclick = closeSettings;
 window.addEventListener('keydown', ev => { if (ev.key === 'Escape' && !els.settingsPanel.classList.contains('hidden')) closeSettings(); });

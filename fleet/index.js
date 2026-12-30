@@ -30,7 +30,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v18';
+const VERSION = 'peer-v19';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -1259,6 +1259,12 @@ function sendConsole(obj) {
   for (const c of consoleClients) if (c.readyState === 1 && c.bufferedAmount < 4 * 1024 * 1024) { try { c.send(data); } catch {} }
 }
 function toastConsole(message, err = false) { sendConsole({ type: 'toast', message, err }); }
+function closeConsoleTabs(reason = 'replaced') {
+  sendConsole({ type: 'close_tab', reason });
+  setTimeout(() => {
+    for (const c of consoleClients) { try { c.close(1000, reason); } catch {} }
+  }, 220);
+}
 
 // ---------- 身份校验与连接限速 ----------
 const ipFails = new Map(); // ip/deviceKey → {count, blockedUntil}
@@ -3341,6 +3347,12 @@ const consoleServer = http.createServer(async (req, res) => {
         return json(res, 409, { ok: false, error: err.message || String(err), ...updater.snapshot() });
       }
     }
+    if (req.method === 'POST' && p === '/api/quit') {
+      json(res, 200, { ok: true, message: 'Remote Fleet 进程正在停止' });
+      closeConsoleTabs('stopped');
+      setTimeout(shutdown, 300);
+      return;
+    }
     if (req.method === 'GET' && p === '/api/audit') return json(res, 200, { ok: true, items: readAudit(Number(url.searchParams.get('limit')) || 50) });
     if (req.method === 'GET' && p === '/api/code') return json(res, 200, codeInfo());
     if (req.method === 'GET' && p === '/api/shares') { await ensureAutoShares(); return json(res, 200, { ok: true, ...(await sharesPublic()) }); }
@@ -3574,6 +3586,17 @@ function openBrowser(url) {
     else spawn('xdg-open', [url], { stdio: 'ignore' }).unref();
   } catch {}
 }
+// 让旧标签先重连：已有控制台标签则复用刷新，不再重复打开新标签，避免越开越多
+async function openConsoleOnce() {
+  if (process.env.RF_NO_OPEN) return;
+  await new Promise(r => setTimeout(r, process.env.RF_UPDATED === '1' ? 1800 : 1600));
+  if (consoleClients.size) {
+    sendConsole({ type: 'refresh_tab' });
+    log('已检测到打开中的控制台标签，直接复用并刷新（未重复打开新标签）');
+    return;
+  }
+  openBrowser(`http://127.0.0.1:${state.consolePort}`);
+}
 function listenHttps(port, attempt = 0) {
   return new Promise((resolve, reject) => {
     const onErr = err => {
@@ -3625,7 +3648,7 @@ try {
 startTimers();
 scheduleRelayRefresh(200);
 if (udp) sendBeacon();
-openBrowser(`http://127.0.0.1:${state.consolePort}`);
+openConsoleOnce();
 log('');
 log(`  Remote Fleet 一体端 ${VERSION} (${process.platform}/${process.arch})`);
 log(`  本机: ${cfg.name}   设备 ID: ${cfg.deviceId}   连接码: ${cfg.code}`);
@@ -3644,6 +3667,7 @@ updater.start();
 
 function shutdown() {
   log('退出');
+  try { closeConsoleTabs('stopped'); } catch {}
   try { fsSvc.closeAll(); } catch {}
   try { guard.stop(); } catch {}
   try { stopClipWatcher(); } catch {}
