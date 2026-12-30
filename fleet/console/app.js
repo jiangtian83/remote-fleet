@@ -11,7 +11,7 @@ const els = {
   optClipLink: $('optClipLink'), optClipLinkAuto: $('optClipLinkAuto'),
   optAutoUpdate: $('optAutoUpdate'), updCur: $('updCur'), updState: $('updState'), updCheckBtn: $('updCheckBtn'), updNote: $('updNote'),
   optAllow: $('optAllow'), saveAllowBtn: $('saveAllowBtn'), optPublic: $('optPublic'), savePublicBtn: $('savePublicBtn'),
-  manualAddr: $('manualAddr'), manualBtn: $('manualBtn'), auditList: $('auditList'),
+  manualAddr: $('manualAddr'), manualBtn: $('manualBtn'), manualList: $('manualList'), auditList: $('auditList'),
   grid: $('grid'), empty: $('empty'), peerHint: $('peerHint'), overview: $('overview'),
   session: $('session'), stage: $('stage'), screen: $('screen'), ime: $('ime'), hint: $('hint'),
   sessionTitle: $('sessionTitle'), sessionMeta: $('sessionMeta'), badgePath: $('badgePath'), badgeViewOnly: $('badgeViewOnly'),
@@ -248,7 +248,7 @@ function renderSelf() {
   else parts.push(self.blockInbound ? '空闲（已禁止远程接管）' : '空闲：可被控制，也可接管其他设备');
   parts.push(self.fileShare === false ? '文件互读：关' : '文件互读：开（已配对电脑可只读看本机磁盘）');
   if (self.relay) parts.push('中继：开');
-  if (self.hub && self.hub !== self.deviceId) parts.push('中继线路已接入');
+  if (self.hub && self.hub !== self.deviceId) parts.push('中继线路已接入' + (self.hubName ? '：' + self.hubName : ''));
   els.selfState.textContent = parts.join(' · ');
   els.selfState.className = 'self-state' + (self.state === 'idle' ? '' : ' ' + (self.state === 'controlled' ? 'busy' : 'ctrl'));
   els.stateDot.className = 'dot' + (self.state === 'controlled' ? ' busy' : self.state === 'controlling' ? ' ctrl' : ' on');
@@ -270,6 +270,31 @@ function renderSelf() {
     els.queueNote.classList.remove('hidden');
     els.queueNote.textContent = `另有 ${self.queue} 台设备正在排队等待接管`;
   } else els.queueNote.classList.add('hidden');
+  renderManualPeers();
+}
+function renderManualPeers() {
+  if (!els.manualList) return;
+  const list = Array.isArray(self?.manualPeers) ? self.manualPeers : [];
+  if (!list.length) { els.manualList.innerHTML = ''; return; }
+  const sig = JSON.stringify(list.map(m => [m.host, m.port, m.name, m.online, m.isRelayHub]));
+  if (sig === renderManualPeers._sig) return;
+  renderManualPeers._sig = sig;
+  els.manualList.innerHTML = list.map(m => {
+    const addr = `${m.host}:${m.port}`;
+    const kind = m.isRelayHub ? '<span class="mtag relay">中继</span>' : '<span class="mtag">设备</span>';
+    const st = m.online ? '' : '<span class="mtag off">离线</span>';
+    const nm = m.name ? `<b>${escapeHtml(m.name)}</b>` : '';
+    return `<div class="m-item"><span class="m-info">${kind}${st}${nm}<span class="m-addr">${escapeHtml(addr)}</span></span><button class="mini" data-addr="${escapeHtml(addr)}">删除</button></div>`;
+  }).join('');
+  els.manualList.querySelectorAll('button[data-addr]').forEach(btn => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const r = await postJson('/api/manual/remove', { addr: btn.dataset.addr });
+      toast(r.ok ? '已删除 ' + btn.dataset.addr : '删除失败', !r.ok);
+      if (r.ok) renderManualPeers._sig = '';
+      try { const s = await (await fetch('/api/self')).json(); self = { ...self, ...s }; renderSelf(); } catch {}
+    };
+  });
 }
 let settingsRendered = false;
 function renderSettings() {
@@ -1413,7 +1438,8 @@ els.manualBtn.onclick = async () => {
   try {
     const r = await postJson('/api/manual', { addr });
     if (!r.ok) return toast(r.error || '添加失败', true);
-    toast('已添加设备 ' + (r.peer?.name || addr) + (r.peer?.relay ? '（可作中继）' : ''));
+    if (r.peer?.isRelayHub) toast('已添加中继 ' + (r.peer.name || addr) + '；接入同一中继的电脑会出现在设备列表');
+    else toast('已添加设备 ' + (r.peer?.name || addr) + (r.peer?.relay ? '（可作中继）' : ''));
     els.manualAddr.value = '';
   } finally { els.manualBtn.disabled = false; }
 };

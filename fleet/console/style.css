@@ -359,3 +359,13 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
 /* 卡片第二行：跨机剪贴板（发 / 取） */
 .clip-actions { display: flex; gap: 8px; padding: 0 13px 12px; }
 .clip-actions button { flex: 1; padding: 6px 8px; font-size: 12px; }
+
+/* 设置 → 手动添加列表（设备 / 中继，可删除） */
+.manual-list { padding: 0 16px 10px; display: flex; flex-direction: column; gap: 4px; border-bottom: 1px solid var(--border); }
+.manual-list:empty { display: none; }
+.m-item { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 3px 0; }
+.m-info { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.m-addr { color: var(--muted); margin-left: 6px; }
+.mtag { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; margin-right: 4px; }
+.mtag.relay { background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }
+.mtag.off { color: #94a3b8; }

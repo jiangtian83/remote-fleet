@@ -1,8 +1,8 @@
 {
   "name": "remote-fleet",
-  "version": "0.18.0",
+  "version": "0.19.0",
   "private": true,
-  "description": "Remote Fleet peer-v19: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard (in-session and direct device-to-device, native CF_HDROP file paste works in WeChat), one-code read-only disk sharing, no nested control (controller cannot be controlled), standalone relay server with one-click scripts and step-by-step deployment guide, one-click Stop Process button and single console tab deduplication, native-dependency self-healing and WSL/XWayland compatibility",
+  "description": "Remote Fleet peer-v20: decentralized remote desktop with auto-update, low-latency capture pipeline, in-browser preview for any file type (Word/Excel/PPT/PDF/video/code), zero-config bidirectional clipboard, one-code read-only disk sharing, no nested control, standalone relay hub with stable directory (relay-visible devices only, relay itself hidden from device list, same-LAN always direct, relay bandwidth-aware quality cap), native-dependency self-healing and WSL/XWayland compatibility",
   "type": "module",
   "scripts": {
     "server": "node server/index.js",
@@ -13,7 +13,8 @@
     "smoke:share": "node scripts/share-smoke.mjs",
     "smoke:clip": "node scripts/clip-smoke.mjs",
     "smoke:files": "node scripts/files-smoke.mjs",
-    "smoke:update": "node scripts/update-smoke.mjs"
+    "smoke:update": "node scripts/update-smoke.mjs",
+    "smoke:relay": "node scripts/relay-smoke.mjs"
   },
   "dependencies": {
     "@nut-tree-fork/nut-js": "^4.2.6",

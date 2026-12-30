@@ -30,7 +30,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v19';
+const VERSION = 'peer-v20';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -63,6 +63,12 @@ function nativeError(kind) {
 // 互通协议版本：同协议的新版本可以互相控制/读文件（旧版本不认新版本号会显示“需升级”，这是 v6→v7 的老问题）
 const PROTO = 1;
 const KNOWN_BRIDGE_MAX = 8; // 2..8 这些版本号之间协议互通，直接放行
+// 独立中继（relay/server.mjs）不是可被控制的电脑：它是基础设施，只负责转发密文。
+// 新中继会带 role:'relay'；老中继只有 version:'relay-1'，一并识别，避免在设备列表里显示成“旧版需升级”。
+function isRelayHubInfo(e) {
+  if (!e) return false;
+  return e.role === 'relay' || String(e.kind || '') === 'relay' || /^relay-/i.test(String(e.version || ''));
+}
 function peerCompatible(e) {
   const m = /^peer-v(\d+)/.exec(String((e && e.version) || ''));
   if (!m) return false;
@@ -372,6 +378,7 @@ async function captureFrame(gen) {
 function maybeAdapt(now, m) {
   if (!render.auto || render.lockMax) return;
   const buffered = m.buffered !== undefined ? m.buffered : linkBuffered(state.control?.conn?.link);
+  const relayPath = state.control?.path === 'relay';
   const lvl = LEVELS[render.level];
   const targetFps = Math.max(1, lvl.fps * Math.max(0.5, render.fpsScale));
   if (now < capStats.cooldownUntil) return;
@@ -382,10 +389,11 @@ function maybeAdapt(now, m) {
   }
   // 只用本机可测的信号：发送积压（真拥塞）+ 实际出帧率是否跟得上当前档位
   // （旧版用跨机时钟算 ackRtt，两台电脑时钟有偏差就会被误判为弱网，一路降档到 1fps 且恢复不了）
-  const behind = capStats.frames >= 4 && capStats.fpsEma > 0 && capStats.fpsEma < targetFps * 0.58;
-  const slow = buffered > 320 * 1024 || behind;
-  const good = buffered < 96 * 1024 && capStats.fpsEma >= targetFps * 0.78;
-  if (process.env.RF_DEBUG_ADAPT) log(`adapt L${render.level} slow=${slow} good=${good} buf=${Math.round(buffered / 1024)}KB fps=${capStats.fpsEma.toFixed(1)}/${targetFps.toFixed(1)} enc=${Math.round(capStats.encodeMs)}ms cap=${Math.round(capStats.captureMs)}ms bytes=${Math.round(m.bytes / 1024)}KB`);
+  const behind = capStats.frames >= 4 && capStats.fpsEma > 0 && capStats.fpsEma < targetFps * (relayPath ? 0.7 : 0.58);
+  // 中继跨公网带宽有限：积压阈值更保守，自动档最高只升到“标清”（用户手动锁定最高档除外）
+  const slow = buffered > (relayPath ? 128 * 1024 : 320 * 1024) || behind;
+  const good = buffered < (relayPath ? 48 * 1024 : 96 * 1024) && capStats.fpsEma >= targetFps * 0.78;
+  if (process.env.RF_DEBUG_ADAPT) log(`adapt L${render.level} slow=${slow} good=${good} buf=${Math.round(buffered / 1024)}KB fps=${capStats.fpsEma.toFixed(1)}/${targetFps.toFixed(1)} enc=${Math.round(capStats.encodeMs)}ms cap=${Math.round(capStats.captureMs)}ms bytes=${Math.round(m.bytes / 1024)}KB relay=${relayPath}`);
   if (slow) {
     capStats.stableSince = 0;
     capStats.slowStreak++;
@@ -400,9 +408,12 @@ function maybeAdapt(now, m) {
   if (!capStats.stableSince) { capStats.stableSince = now; return; }
   if (now - capStats.stableSince < 4000) return;
   capStats.stableSince = now;
+  const maxLevel = relayPath ? Math.min(1, LEVELS.length - 1) : LEVELS.length - 1;
   if (render.fpsScale < 1) {
     applyRenderConfig({ fpsScale: Math.min(1, +(render.fpsScale + 0.25).toFixed(2)) });
-  } else if (render.level < LEVELS.length - 1) {
+  } else if (render.level >= maxLevel && relayPath) {
+    return; // 中继会话保持在不超过「标清」的自动档，避免把云服务器带宽打满导致操作延迟/断线
+  } else if (render.level < maxLevel) {
     applyRenderConfig({ level: render.level + 1 });
     log(`自适应升档 → ${LEVELS[render.level].name}`);
   }
@@ -1765,10 +1776,14 @@ function makeRelayLink(conn, remoteId, sid, channel) {
 }
 
 // ---------- 中继（Hub，仅转发密文，不持有会话密钥） ----------
-const hubClients = new Map(); // nodeId → { ws, nodeId, self, entries }
+// 中继目录只收录「真正接入本中继的客户端」，不再把客户端的局域网邻居一起广播出去
+// （那些邻居并没有接入中继，既连不上，也会在不同网段的设备列表里忽隐忽现）。
+// 客户端断线后目录保留 20 秒：网络抖动重连时不至于让所有人的列表闪一下。
+const hubClients = new Map(); // nodeId → { ws, nodeId, self, goneAt }
+const HUB_CLIENT_GRACE_MS = 20000;
 function handleRelaySocket(ws, nodeId) {
   if (!cfg.relay) { rawSend(ws, { type: 'relay_err', fatal: true, error: '该节点未开启中继' }); try { ws.close(4004, 'relay disabled'); } catch {} return; }
-  const client = { ws, nodeId, self: null, entries: [] };
+  const client = { ws, nodeId, self: null, goneAt: 0 };
   ws.on('message', raw => {
     let m; try { m = JSON.parse(raw.toString('utf8')); } catch { return; }
     if (!m || typeof m.type !== 'string') return;
@@ -1776,7 +1791,7 @@ function handleRelaySocket(ws, nodeId) {
       case 'relay_hello': {
         if (m.deviceId !== nodeId) { try { ws.close(4003, 'identity mismatch'); } catch {} return; }
         client.self = m.self && m.self.id === nodeId ? m.self : null;
-        client.entries = Array.isArray(m.entries) ? m.entries : [];
+        client.ws = ws; client.goneAt = 0;
         hubClients.set(nodeId, client);
         rawSend(ws, { type: 'relay_ready', hubId: cfg.deviceId, entries: buildRelaySnapshot() });
         log(`中继: ${String(client.self?.name || nodeId.slice(0, 8))} 已接入`);
@@ -1784,19 +1799,22 @@ function handleRelaySocket(ws, nodeId) {
       }
       case 'dir_advert': {
         if (m.self && m.self.id === nodeId) client.self = m.self;
-        if (Array.isArray(m.entries)) client.entries = m.entries;
         break;
       }
       case 'relay_to': {
         const target = hubClients.get(String(m.to || ''));
-        if (!target || target.ws.readyState !== WebSocket.OPEN) { rawSend(ws, { type: 'relay_err', nonce: m.nonce, error: 'offline' }); break; }
+        if (!target || target.goneAt || !target.ws || target.ws.readyState !== WebSocket.OPEN) { rawSend(ws, { type: 'relay_err', nonce: m.nonce, error: 'offline' }); break; }
         rawSend(target.ws, { type: 'relay_from', from: nodeId, payload: m.payload });
         break;
       }
       case 'ping': rawSend(ws, { type: 'pong' }); break;
     }
   });
-  const drop = () => { if (hubClients.get(nodeId) === client) { hubClients.delete(nodeId); log(`中继: ${nodeId.slice(0, 8)} 断开`); } };
+  const drop = () => {
+    if (hubClients.get(nodeId) !== client) return;
+    client.goneAt = nowMs();
+    client.ws = null;
+  };
   ws.on('close', drop);
   ws.on('error', () => {});
   ws.on('pong', () => { client.alive = true; });
@@ -1813,17 +1831,23 @@ function buildRelaySnapshot() {
   put({ ...selfEntry(), hub: cfg.deviceId, addrs: ownAddrs().filter(a => a.src !== 'loopback') });
   for (const c of hubClients.values()) {
     if (c.self) put({ ...c.self, hub: cfg.deviceId, addrs: (c.self.addrs || []).filter(a => a.src !== 'loopback') });
-    for (const e of c.entries) put(e);
   }
   return [...map.values()].map(({ _seen, ...e }) => e);
 }
 setInterval(() => {
-  if (!cfg.relay || !hubClients.size) return;
+  if (!cfg.relay) return;
+  const now = nowMs();
+  for (const [id, c] of hubClients) {
+    if (c.goneAt && now - c.goneAt > HUB_CLIENT_GRACE_MS) { hubClients.delete(id); log(`中继: ${id.slice(0, 8)} 断开`); }
+  }
+  if (!hubClients.size) return;
   const data = JSON.stringify({ type: 'dir', hubId: cfg.deviceId, entries: buildRelaySnapshot() });
-  for (const c of hubClients.values()) if (c.ws.readyState === WebSocket.OPEN && c.ws.bufferedAmount < 512 * 1024) { try { c.ws.send(data); } catch {} }
+  for (const c of hubClients.values()) {
+    if (c.ws && c.ws.readyState === WebSocket.OPEN && c.ws.bufferedAmount < 512 * 1024) { try { c.ws.send(data); } catch {} }
+  }
 }, 1500).unref();
 function closeHubClients() {
-  for (const c of hubClients.values()) { try { rawSend(c.ws, { type: 'relay_err', fatal: true, error: '中继已关闭' }); c.ws.close(4004, 'relay disabled'); } catch {} }
+  for (const c of hubClients.values()) { try { if (c.ws) { rawSend(c.ws, { type: 'relay_err', fatal: true, error: '中继已关闭' }); c.ws.close(4004, 'relay disabled'); } } catch {} }
   hubClients.clear();
 }
 
@@ -1834,16 +1858,23 @@ const relayHandshakes = new Map(); // sid → { resolve, reject, timer, targetId
 let relayRefreshTimer = null;
 let relayDialSeq = 0;
 
+const ADDR_SRC_RANK = { loopback: 0, lan: 0, manual: 1, 'relay-dir': 5 };
 function mergeAddrs(a, b) {
   const out = [];
-  const seen = new Set();
+  const byKey = new Map();
   for (const x of [...(a || []), ...(b || [])]) {
     if (!x || !x.host || !x.port) continue;
     const host = String(x.host), port = Number(x.port);
     const key = `${host}:${port}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ host, port, src: x.src || 'lan' });
+    const cur = byKey.get(key);
+    if (cur) {
+      // 同一地址有多个来源时保留更强的来源（本地局域网 > 手动 > 中继目录），避免同网段被当成中继地址
+      if ((ADDR_SRC_RANK[x.src || ''] ?? 3) < (ADDR_SRC_RANK[cur.src || ''] ?? 3)) cur.src = x.src;
+      continue;
+    }
+    const item = { host, port, src: x.src || 'lan' };
+    byKey.set(key, item);
+    out.push(item);
   }
   return out;
 }
@@ -1898,7 +1929,7 @@ function relayCandidates() {
   const now = nowMs();
   for (const e of lanPeers.values()) if (e.relay && now - e.lastSeen < 9000) add(e.id, [{ host: e.host, port: e.relayPort || e.port, src: 'lan' }]);
   for (const e of manualPeers.values()) if (e.relay && e.online) add(e.id, [{ host: e.host, port: e.relayPort || e.port, src: 'manual' }]);
-  for (const e of remoteDir.values()) if (e.relay && now - (e._seen || 0) < 15000) add(e.id, normalizeAddrs(e.addrs));
+  for (const e of remoteDir.values()) if (e.relay && !isRelayHubInfo(e) && now - (e._seen || 0) < REMOTE_DIR_TTL_MS) add(e.id, normalizeAddrs(e.addrs));
   for (const [id, r] of relayNodes) add(id, r.addrs);
   if (!cfg.relay) map.delete(cfg.deviceId);
   return [...map.values()].filter(c => c.addrs.length).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -1946,7 +1977,7 @@ function ensureRelayConn(hubId) {
   if (relayDialing.has(hubId)) return relayDialing.get(hubId);
   const p = (async () => {
     const ws = await dialRelaySocket(hubId);
-    const conn = { hubId, ws, ready: false, pending: new Map(), links: new Set() };
+    const conn = { hubId, ws, ready: false, pending: new Map(), links: new Set(), lastSeenAt: nowMs(), watchdog: null };
     await new Promise((resolve, reject) => {
       let done = false;
       const timer = setTimeout(() => { if (!done) { done = true; reject(new Error('中继握手超时')); } }, 4000);
@@ -1956,6 +1987,7 @@ function ensureRelayConn(hubId) {
         if (err) reject(err); else resolve();
       };
       ws.on('message', raw => {
+        conn.lastSeenAt = nowMs();
         let m; try { m = JSON.parse(raw.toString('utf8')); } catch { return; }
         if (!m || typeof m.type !== 'string') return;
         if (m.type === 'relay_ready') { conn.ready = true; finish(); onRelayConnMessage(conn, m); return; }
@@ -1964,8 +1996,15 @@ function ensureRelayConn(hubId) {
       });
       ws.on('close', () => { finish(new Error('中继连接已关闭')); if (conn.ready) handleRelayConnClosed(conn); });
       ws.on('error', () => {});
-      rawSend(ws, { type: 'relay_hello', deviceId: cfg.deviceId, self: selfAdvert(), entries: lanAdvert() });
+      // 只注册自己的设备信息；不再把本机看到的局域网邻居塞进中继目录
+      rawSend(ws, { type: 'relay_hello', deviceId: cfg.deviceId, self: selfAdvert(), entries: [] });
     });
+    // 中继每 1.5 秒广播一次目录，15 秒收不到任何消息视为连接假死，主动断开走重连
+    conn.watchdog = setInterval(() => {
+      if (!conn.ready) return;
+      if (nowMs() - conn.lastSeenAt > 15000) { try { conn.ws.terminate(); } catch { try { conn.ws.close(); } catch {} } }
+    }, 4000);
+    conn.watchdog.unref?.();
     relayPool.set(hubId, conn);
     return conn;
   })();
@@ -1975,7 +2014,9 @@ function ensureRelayConn(hubId) {
   return p;
 }
 function handleRelayConnClosed(conn) {
+  if (conn.watchdog) { clearInterval(conn.watchdog); conn.watchdog = null; }
   if (relayPool.get(conn.hubId) === conn) relayPool.delete(conn.hubId);
+  if (!relayPool.size) state.selfHubHint = '';
   for (const p of conn.pending.values()) { clearTimeout(p.timer); p.reject(new Error('中继连接中断')); }
   conn.pending.clear();
   for (const link of [...conn.links]) { try { link.close(); } catch {} }
@@ -1995,17 +2036,24 @@ function onRelayConnMessage(conn, m) {
   }
 }
 function sendDirAdvertAll() {
-  const msg = JSON.stringify({ type: 'dir_advert', self: selfAdvert(), entries: lanAdvert() });
+  const msg = JSON.stringify({ type: 'dir_advert', self: selfAdvert(), entries: [] });
   for (const conn of relayPool.values()) if (conn.ready && conn.ws.readyState === WebSocket.OPEN && conn.ws.bufferedAmount < 256 * 1024) { try { conn.ws.send(msg); } catch {} }
 }
+const REMOTE_DIR_TTL_MS = 30000; // 中继目录项的本地保留时间：短暂断线重连时不至于从设备列表消失
 function handleDirectory(entries, hubId) {
   if (!Array.isArray(entries)) return;
   const now = nowMs();
   for (const e of entries) {
     if (!e || !e.id) continue;
     if (e.id === cfg.deviceId) { if (e.hub) state.selfHubHint = e.hub; continue; }
-    remoteDir.set(e.id, { ...e, addrs: normalizeAddrs(e.addrs), _seen: now });
+    // 只认真正接入中继的节点（都会带 hub 字段）；老中继可能把某客户端的局域网邻居也塞进目录，这里过滤掉
+    if (!e.hub) continue;
+    // 经中继目录拿到的地址只是对方的局域网地址（多半与你不在同一网段），标记为 relay-dir，
+    // 不再当成“同局域网直连地址”去尝试，避免连接前先卡 2.5 秒超时、也避免误显示成局域网。
+    const addrs = normalizeAddrs(e.addrs).map(a => ({ ...a, src: 'relay-dir' }));
+    remoteDir.set(e.id, { ...e, addrs, _seen: now });
   }
+  for (const [id, e] of remoteDir) if (now - (e._seen || 0) > REMOTE_DIR_TTL_MS) remoteDir.delete(id);
   scheduleRelayRefresh(500);
 }
 function handleRelayFrom(conn, from, payload) {
@@ -2053,7 +2101,7 @@ function relayHandshakeAsController(conn, targetId) {
   return new Promise((resolve, reject) => {
     const sid = crypto.randomBytes(9).toString('hex');
     const eph = generateEphemeral();
-    const timer = setTimeout(() => { relayHandshakes.delete(sid); conn.pending.delete(sid); reject(new Error('目标无响应')); }, 3000);
+    const timer = setTimeout(() => { relayHandshakes.delete(sid); conn.pending.delete(sid); reject(new Error('目标无响应')); }, 6000);
     conn.pending.set(sid, { timer, reject: err => { clearTimeout(timer); relayHandshakes.delete(sid); reject(err); } });
     relayHandshakes.set(sid, {
       conn, eph, targetId,
@@ -2148,7 +2196,7 @@ const manualPeers = new Map(); // "host:port" → peer
 const remoteDir = new Map();  // id → 经中继同步来的目录项
 const relayNodes = new Map(); // id → { id, addrs }
 const DISC_PORT = Number(process.env.RF_DISCOVERY_PORT || 17601);
-const LAN_TTL_MS = 7000;
+const LAN_TTL_MS = 9000;
 
 function beaconPayload() {
   return JSON.stringify({
@@ -2217,39 +2265,31 @@ function cleanupLan() {
     if (now - p.lastSeen > LAN_TTL_MS * 4) { lanPeers.delete(id); continue; }
     if (p.relay) relayNodes.set(id, { id, addrs: mergeAddrs(relayNodes.get(id)?.addrs, [{ host: p.host, port: p.relayPort, src: 'lan' }]) });
   }
+  for (const [id, e] of remoteDir) if (now - (e._seen || 0) > REMOTE_DIR_TTL_MS) remoteDir.delete(id);
 }
-function lanAdvert() {
-  const now = nowMs();
-  const out = [];
-  for (const p of lanPeers.values()) {
-    if (now - p.lastSeen > 9000) continue;
-    out.push({
-      id: p.id, name: p.name, os: p.os, arch: p.arch, screen: p.screen, monitors: p.monitors || 0,
-      port: p.port, state: p.state, version: p.version, proto: p.proto || 0, relay: p.relay, relayPort: p.relayPort,
-      addrs: [{ host: p.host, port: p.port, src: 'lan' }]
-    });
-  }
-  return out;
-}
+const manualLastOk = new Map(); // "host:port" → 最近一次成功探测时间（单次失败不立刻判离线，避免列表闪烁）
+const MANUAL_GRACE_MS = 20000;
 async function refreshManualPeers() {
   for (const entry of cfg.manualPeers) {
     const key = `${entry.host}:${entry.port}`;
     try {
       const { json: info, latency } = await httpsGetJson(entry.host, entry.port, '/api/info', 1500);
       if (!info || !info.deviceId || info.deviceId === cfg.deviceId) continue;
+      manualLastOk.set(key, nowMs());
       manualPeers.set(key, {
         id: String(info.deviceId), name: String(info.name || entry.host), os: String(info.os || ''), arch: String(info.arch || ''),
         screen: info.screen || { width: 0, height: 0 }, monitors: info.monitors?.length || 0, host: entry.host, port: entry.port,
         state: info.state || 'idle', version: info.version || '', proto: Number(info.proto) || 0, relay: !!info.relay, relayPort: Number(info.relayPort) || entry.port,
-        hub: info.hub || '', online: true, latency, addrs: [{ host: entry.host, port: entry.port, src: 'manual' }], lastSeen: nowMs()
+        role: String(info.role || ''), hub: info.hub || '', online: true, latency, addrs: [{ host: entry.host, port: entry.port, src: 'manual' }], lastSeen: nowMs()
       });
       if (info.relay) relayNodes.set(String(info.deviceId), { id: String(info.deviceId), addrs: mergeAddrs(relayNodes.get(String(info.deviceId))?.addrs, [{ host: entry.host, port: Number(info.relayPort) || entry.port, src: 'manual' }]) });
     } catch {
       const old = manualPeers.get(key);
+      if (old && old.online && nowMs() - (manualLastOk.get(key) || 0) < MANUAL_GRACE_MS) continue;
       manualPeers.set(key, {
         id: old?.id || `manual:${key}`, name: old?.name || entry.host, os: old?.os || '', arch: old?.arch || '',
         screen: old?.screen || { width: 0, height: 0 }, host: entry.host, port: entry.port, state: 'offline',
-        version: old?.version || '', proto: old?.proto || 0, relay: !!old?.relay, relayPort: old?.relayPort || entry.port,
+        version: old?.version || '', proto: old?.proto || 0, relay: !!old?.relay, relayPort: old?.relayPort || entry.port, role: old?.role || '',
         online: false, latency: 0, addrs: [{ host: entry.host, port: entry.port, src: 'manual' }]
       });
     }
@@ -2278,12 +2318,13 @@ function peerList() {
     const cur = map.get(id) || { id, addrs: [], sources: [] };
     const next = { ...cur, ...patch, id };
     if (!patch.hub && cur.hub) next.hub = cur.hub;
+    if (!patch.role && cur.role) next.role = cur.role;
     next.addrs = mergeAddrs(cur.addrs, addrs || []);
     if (!cur.sources.includes(source)) next.sources = [...cur.sources, source];
     map.set(id, next);
   };
   for (const e of remoteDir.values()) {
-    if (now - (e._seen || 0) > 15000) continue;
+    if (now - (e._seen || 0) > REMOTE_DIR_TTL_MS) continue;
     upsert(e.id, { ...e, online: true, _seen: undefined }, normalizeAddrs(e.addrs), 'relay-dir');
   }
   for (const p of lanPeers.values()) {
@@ -2297,16 +2338,18 @@ function peerList() {
     upsert(m.id, {
       name: m.name, os: m.os, arch: m.arch, screen: m.screen, monitors: m.monitors || 0, state: m.state,
       version: m.version, proto: m.proto || 0, relay: m.relay, relayPort: m.relayPort, hub: m.hub || undefined, latency: m.latency || 0,
-      online: !!m.online, lastSeen: m.online ? (m.lastSeen || now) : 0
+      role: m.role || undefined, online: !!m.online, lastSeen: m.online ? (m.lastSeen || now) : 0
     }, m.addrs || [{ host: m.host, port: m.port, src: 'manual' }], 'manual');
   }
   map.delete(cfg.deviceId);
   const out = [];
   for (const e of map.values()) {
+    // 独立中继节点只是转发基础设施，不是可被控制的电脑：不进入设备列表，也不参与版本比较
+    if (isRelayHubInfo(e)) continue;
     const paths = {
-      lan: e.addrs.some(a => a.src === 'lan'),
-      manual: e.addrs.some(a => a.src === 'manual'),
-      relay: !!(e.hub && relayNodeAddrs(e.hub).length)
+      lan: e.sources.includes('lan'),
+      manual: e.sources.includes('manual'),
+      relay: e.sources.includes('relay-dir') || !!(e.hub && relayNodeAddrs(e.hub).length)
     };
     out.push({
       id: e.id, name: e.name || e.id.slice(0, 8), os: e.os || '', arch: e.arch || '', screen: e.screen || { width: 0, height: 0 },
@@ -2420,8 +2463,12 @@ async function beginController(peer, opts = {}) {
 }
 async function openPeerLink(peer) {
   const errors = [];
-  // 1) 直连（LAN / 手动添加的地址）；RF_FORCE_RELAY 仅用于自动化测试模拟“NAT 后无直连”
-  const addrs = process.env.RF_FORCE_RELAY ? [] : (peer.addrs || []).filter(a => a && a.host && a.port);
+  // 1) 直连（本地局域网发现 / 手动添加）；RF_FORCE_RELAY 仅用于自动化测试模拟“NAT 后无直连”
+  // 仅尝试本地发现或手动添加的地址；中继目录带来的对方局域网地址跨网段不可达，直接跳过，避免无谓超时。
+  // 同一局域网（有本地 lan 地址）永远先走直连，只有直连失败才回退中继。
+  const addrs = process.env.RF_FORCE_RELAY ? [] : (peer.addrs || [])
+    .filter(a => a && a.host && a.port && a.src !== 'relay-dir')
+    .sort((a, b) => (ADDR_SRC_RANK[a.src || ''] ?? 3) - (ADDR_SRC_RANK[b.src || ''] ?? 3));
   for (const a of addrs) {
     try {
       const ws = await connectWss(a.host, a.port, '/peer', peer.id, 2500);
@@ -2471,7 +2518,7 @@ function onControllerMessage(msg) {
         ctl.viewOnly = !!msg.viewOnly || ctl.viewOnly; ctl.queuePos = 0;
         if (Array.isArray(msg.monitors) && msg.monitors.length) ctl.monitors = msg.monitors;
         if (Number(msg.idleTimeoutMs)) ctl.idleTimeoutMs = Number(msg.idleTimeoutMs);
-        const startLevel = wasRecovering ? 0 : 1; // 断线恢复：从低档重起再自动升
+        const startLevel = (wasRecovering || ctl.path === 'relay') ? 0 : 1; // 断线恢复或中继：从低档重起再自动升
         sendToControllerSubscribe({ level: startLevel, reset: true });
         if (ctl.clipAuto) startCtlClipWatcher();   // 默认开启：双向剪贴板自动互通
         startLease();
@@ -3157,8 +3204,27 @@ function selfInfoPublic() {
     native: nativeStatus
   };
 }
+function currentHubInfo() {
+  const hubId = state.primaryHubId || state.selfHubHint || '';
+  if (!hubId) return null;
+  let name = '';
+  for (const m of manualPeers.values()) if (m.id === hubId && m.name) { name = m.name; break; }
+  if (!name) { const e = remoteDir.get(hubId); if (e && e.name) name = String(e.name); }
+  return { id: hubId, name };
+}
 function selfInfo() {
   const info = selfInfoPublic();
+  const hubInfo = currentHubInfo();
+  info.hubName = hubInfo ? hubInfo.name : '';
+  // 设置里展示「手动添加」列表：是电脑还是中继、是否在线，支持删除（尤其是删掉之后不再连某个中继）
+  info.manualPeers = cfg.manualPeers.map(entry => {
+    const key = `${entry.host}:${entry.port}`;
+    const m = manualPeers.get(key);
+    return {
+      host: entry.host, port: entry.port, id: m?.id || '', name: m?.name || '',
+      role: m?.role || '', isRelayHub: isRelayHubInfo(m), online: !!m?.online
+    };
+  });
   info.idleTimeoutMs = cfg.idleTimeoutMs; info.allowList = cfg.allowList; info.trustedControllers = cfg.trustedControllers.length;
   info.tempCodes = cfg.tempCodes.map(t => ({ code: t.code, exp: t.exp }));
   info.code = cfg.code;   info.controlling = state.mode === 'controlling' ? { targetId: state.controlling.targetId, targetName: state.controlling.targetName } : null;
@@ -3453,7 +3519,9 @@ const consoleServer = http.createServer(async (req, res) => {
         peer: {
           id: String(info.deviceId), name: String(info.name || host), os: String(info.os || ''),
           screen: info.screen || { width: 0, height: 0 }, state: info.state || 'idle',
-          version: info.version || '', host, port, online: true, latency, relay: !!info.relay, addrs: [{ host, port, src: 'manual' }], paths: { lan: false, manual: true, relay: false }
+          version: info.version || '', host, port, online: true, latency, relay: !!info.relay, addrs: [{ host, port, src: 'manual' }],
+          role: String(info.role || ''), isRelayHub: isRelayHubInfo(info),
+          paths: { lan: false, manual: true, relay: false }
         }
       });
     }
@@ -3462,8 +3530,21 @@ const consoleServer = http.createServer(async (req, res) => {
       const raw = String(body.addr || '').trim();
       const idx = cfg.manualPeers.findIndex(x => `${x.host}:${x.port}` === raw || x.host === raw);
       if (idx >= 0) { cfg.manualPeers.splice(idx, 1); saveConfig(cfg); }
-      for (const [k, v] of manualPeers) if (`${v.host}:${v.port}` === raw || v.host === raw) manualPeers.delete(k);
-      return json(res, 200, { ok: true });
+      const removed = [];
+      for (const [k, v] of manualPeers) {
+        if (`${v.host}:${v.port}` === raw || v.host === raw) { removed.push(v); manualPeers.delete(k); manualLastOk.delete(k); }
+      }
+      for (const v of removed) {
+        if (![...manualPeers.values()].some(x => x.id === v.id && x.online)) {
+          relayNodes.delete(v.id);
+          if (state.selfHubHint === v.id) state.selfHubHint = '';
+          for (const [id, e] of remoteDir) if (id === v.id || e.hub === v.id) remoteDir.delete(id);
+          const c = relayPool.get(v.id);
+          if (c) { try { c.ws.close(); } catch {} }
+        }
+      }
+      scheduleRelayRefresh(100);
+      return json(res, 200, { ok: true, removed: idx >= 0 || removed.length > 0 });
     }
     json(res, 404, { ok: false, error: 'not found' });
   } catch (err) {

@@ -36,7 +36,9 @@ function mergeAddrs(a, b) {
   return out;
 }
 
-const hubClients = new Map(); // nodeId → { ws, nodeId, self, entries, alive }
+// 目录只包含中继自身 + 真正接入本中继的客户端；客户端断线后保留 20 秒再移除，避免网络抖动导致各端列表闪烁。
+const GRACE_MS = 20000;
+const hubClients = new Map(); // nodeId → { ws, nodeId, self, alive, goneAt }
 function buildRelaySnapshot() {
   const map = new Map();
   const put = e => {
@@ -47,26 +49,27 @@ function buildRelaySnapshot() {
     map.set(e.id, next);
   };
   put({ id: identity.deviceId, name: NAME, os: process.platform, arch: process.arch,
-    screen: { width: 0, height: 0 }, version: 'relay-1', proto: 1, state: 'idle',
+    screen: { width: 0, height: 0 }, version: 'relay-1', proto: 1, state: 'idle', role: 'relay',
     relay: true, relayPort: PORT, hub: identity.deviceId,
     addrs: PUBLIC_HOST ? [{ host: PUBLIC_HOST, port: PORT, src: 'manual' }] : [] });
   for (const c of hubClients.values()) {
     if (c.self) put({ ...c.self, hub: identity.deviceId, addrs: (c.self.addrs || []).filter(a => a.src !== 'loopback') });
-    for (const e of c.entries) put(e);
   }
   return [...map.values()].map(({ _seen, ...e }) => e);
 }
 
 function handleRelaySocket(ws, nodeId) {
-  const client = { ws, nodeId, self: null, entries: [], alive: true };
+  const client = { ws, nodeId, self: null, alive: true, goneAt: 0 };
   ws.on('message', raw => {
     let m; try { m = JSON.parse(raw.toString('utf8')); } catch { return; }
     if (!m || typeof m.type !== 'string') return;
     switch (m.type) {
       case 'relay_hello': {
         if (m.deviceId !== nodeId) { try { ws.close(4003, 'identity mismatch'); } catch {} return; }
+        client.ws = ws;
         client.self = m.self && m.self.id === nodeId ? m.self : null;
-        client.entries = Array.isArray(m.entries) ? m.entries : [];
+        client.goneAt = 0;
+        client.alive = true;
         hubClients.set(nodeId, client);
         rawSend(ws, { type: 'relay_ready', hubId: identity.deviceId, entries: buildRelaySnapshot() });
         log(`接入 ${String(client.self?.name || nodeId.slice(0, 8))} (${nodeId.slice(0, 8)})`);
@@ -74,12 +77,11 @@ function handleRelaySocket(ws, nodeId) {
       }
       case 'dir_advert': {
         if (m.self && m.self.id === nodeId) client.self = m.self;
-        if (Array.isArray(m.entries)) client.entries = m.entries;
         break;
       }
       case 'relay_to': {
         const target = hubClients.get(String(m.to || ''));
-        if (!target || target.ws.readyState !== WebSocket.OPEN) {
+        if (!target || target.goneAt || !target.ws || target.ws.readyState !== WebSocket.OPEN) {
           rawSend(ws, { type: 'relay_err', nonce: m.nonce, error: 'offline' });
           break;
         }
@@ -90,7 +92,10 @@ function handleRelaySocket(ws, nodeId) {
     }
   });
   ws.on('close', () => {
-    if (hubClients.get(nodeId) === client) { hubClients.delete(nodeId); log(`断开 ${nodeId.slice(0, 8)}`); }
+    if (hubClients.get(nodeId) !== client) return;
+    client.goneAt = Date.now();
+    client.ws = null;
+    log(`暂离 ${nodeId.slice(0, 8)}（目录保留 ${Math.round(GRACE_MS / 1000)} 秒）`);
   });
   ws.on('error', () => {});
   ws.on('pong', () => { client.alive = true; });
@@ -110,7 +115,7 @@ const server = https.createServer({
     return res.end(JSON.stringify({
       deviceId: identity.deviceId, name: NAME, os: process.platform, arch: process.arch,
       screen: { width: 0, height: 0 }, monitors: 0, port: PORT, consolePort: 0,
-      version: 'relay-1', proto: 1, state: 'idle', relay: true, relayPort: PORT,
+      version: 'relay-1', proto: 1, state: 'idle', role: 'relay', relay: true, relayPort: PORT,
       hub: identity.deviceId,
       addrs: PUBLIC_HOST ? [{ host: PUBLIC_HOST, port: PORT, src: 'manual' }] : []
     }));
@@ -127,10 +132,14 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 setInterval(() => {
+  const now = Date.now();
+  for (const [id, c] of hubClients) {
+    if (c.goneAt && now - c.goneAt > GRACE_MS) { hubClients.delete(id); log(`断开 ${id.slice(0, 8)}`); }
+  }
   if (!hubClients.size) return;
   const data = JSON.stringify({ type: 'dir', hubId: identity.deviceId, entries: buildRelaySnapshot() });
   for (const c of hubClients.values()) {
-    if (c.ws.readyState === WebSocket.OPEN && c.ws.bufferedAmount < 512 * 1024) {
+    if (c.ws && c.ws.readyState === WebSocket.OPEN && c.ws.bufferedAmount < 512 * 1024) {
       try { c.ws.send(data); } catch {}
     }
   }
@@ -138,6 +147,7 @@ setInterval(() => {
 
 setInterval(() => {
   for (const c of hubClients.values()) {
+    if (!c.ws || c.ws.readyState !== WebSocket.OPEN) continue;
     if (!c.alive) { try { c.ws.terminate(); } catch {} continue; }
     c.alive = false;
     try { c.ws.ping(); } catch {}
