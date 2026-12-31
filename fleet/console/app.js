@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v31'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v32'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -193,6 +193,12 @@ function handleServerMessage(m) {
       break;
     case 'toast':
       toast(m.message, !!m.err);
+      break;
+    case 'text_focus':
+      // 被控端上点到了文本输入框（Mac / Windows 焦点探测）：手机端自动弹出软键盘
+      if (isTouchClient() && session && session.status === 'connected' && !session.viewOnly && document.activeElement !== els.ime) {
+        try { els.ime.focus({ preventScroll: true }); } catch { try { els.ime.focus(); } catch {} }
+      }
       break;
     case 'trusted':
       if (m.peerId && !trusted.includes(m.peerId)) { trusted.push(m.peerId); saveTrusted(); }
@@ -713,6 +719,39 @@ function renderFrame(msg) {
   els.hint.classList.add('hidden');
   queueSessionFrame(msg);
 }
+// ---------- 远程鼠标指针（macOS 被控端画面不带指针，帧消息附带归一化坐标，这里画在 canvas 上） ----------
+let remoteCursor = null;      // { x, y } 归一化 0~1；null 表示不显示
+let lastCursorInputAt = 0;    // 本机最近一次发鼠标事件的时间：刚发出去 450ms 内以本机预测坐标为准，不被迟到的旧帧覆盖
+let lastFrameImg = null;
+let cursorRedrawPending = false;
+function drawCursorOverlay(ctx, cv) {
+  if (!remoteCursor) return;
+  const x = remoteCursor.x * cv.width, y = remoteCursor.y * cv.height;
+  const s = Math.max(1, cv.width / 560);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+  ctx.beginPath();
+  ctx.moveTo(0, 0); ctx.lineTo(0, 15.5); ctx.lineTo(3.9, 12.1); ctx.lineTo(6.6, 18); ctx.lineTo(9.4, 16.7); ctx.lineTo(6.7, 10.9); ctx.lineTo(11.6, 10.6); ctx.closePath();
+  ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 2.5; ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 1;
+  ctx.fillStyle = '#ffffff'; ctx.fill();
+  ctx.shadowColor = 'transparent';
+  ctx.lineWidth = 1.2; ctx.strokeStyle = '#111827'; ctx.lineJoin = 'round'; ctx.stroke();
+  ctx.restore();
+}
+function refreshCursorOverlay() {
+  if (!session) return;
+  const cv = els.screen;
+  if (!cv.width || !cv.height) return;
+  const ctx = cv.getContext('2d');
+  if (lastFrameImg) { try { ctx.drawImage(lastFrameImg, 0, 0, cv.width, cv.height); } catch {} }
+  drawCursorOverlay(ctx, cv);
+}
+function scheduleCursorOverlay() {
+  if (cursorRedrawPending) return;
+  cursorRedrawPending = true;
+  requestAnimationFrame(() => { cursorRedrawPending = false; refreshCursorOverlay(); });
+}
 let sessionFrame = null;
 let sessionDrawing = false;
 function queueSessionFrame(msg) {
@@ -733,6 +772,9 @@ async function pumpSessionFrame() {
       if (cv.width !== m.width || cv.height !== m.height) { cv.width = m.width; cv.height = m.height; }
       const ctx = cv.getContext('2d');
       ctx.drawImage(img, 0, 0, cv.width, cv.height);
+      lastFrameImg = img;
+      if (m.cursor !== undefined && Date.now() - lastCursorInputAt > 450) remoteCursor = m.cursor || null;
+      drawCursorOverlay(ctx, cv);
       fpsFrames.push(Date.now());
       const cut = Date.now() - 1000;
       while (fpsFrames.length && fpsFrames[0] < cut) fpsFrames.shift();
@@ -742,7 +784,10 @@ async function pumpSessionFrame() {
 }
 function clearScreen() {
   sessionFrame = null;
+  lastFrameImg = null;
+  remoteCursor = null;
   try { resetViewZoom(); } catch {}
+  try { const ctx = els.screen.getContext('2d'); if (els.screen.width && els.screen.height) ctx.clearRect(0, 0, els.screen.width, els.screen.height); } catch {}
   const cv = els.screen;
   cv.style.width = ''; cv.style.height = '';
   if (cv.width && cv.height) { try { cv.getContext('2d').clearRect(0, 0, cv.width, cv.height); } catch {} }
@@ -775,6 +820,15 @@ function focusIme() { if (session) { try { els.ime.focus({ preventScroll: true }
 function sendInput(event) {
   if (!isControllable() || !session || !session.peer) return;
   const size = frameSize.get(session.peer.id);
+  if (size && size.width && size.height && (event.action === 'move' || event.action === 'down')) {
+    const fx = Math.min(1, Math.max(0, event.x / size.width));
+    const fy = Math.min(1, Math.max(0, event.y / size.height));
+    lastCursorInputAt = Date.now();
+    if (isMacTarget() && (!remoteCursor || Math.abs(remoteCursor.x - fx) > 0.0005 || Math.abs(remoteCursor.y - fy) > 0.0005)) {
+      remoteCursor = { x: fx, y: fy };
+      scheduleCursorOverlay();
+    }
+  }
   sendCmd('input', { event: { ...event, viewWidth: size?.width || 0, viewHeight: size?.height || 0 } });
 }
 function toViewCoords(clientX, clientY) {
@@ -932,7 +986,7 @@ els.stage.addEventListener('touchstart', ev => {
     const panning = viewZoom.s > 1.02;
     touchState = { mode: panning ? 'pan' : 'single', startX: t.clientX, startY: t.clientY, startT: Date.now(), moved: false, lastMove: 0, twoY: 0, lastX: t.clientX, lastY: t.clientY };
     if (!panning) {
-      // 不在 touchstart 立刻 focusIme：三指滑屏时第一根手指落下就会弹起输入法、打乱手势；点按抬手时再唤起输入法
+      // 不在 touchstart 唤起输入法：三指滑屏时第一根手指落下就弹输入法会打乱手势；点按也不再自动弹键盘
       const p = toViewCoords(t.clientX, t.clientY);
       if (p) sendInput({ action: 'move', ...p });
     }
@@ -1032,7 +1086,7 @@ els.stage.addEventListener('touchend', ev => {
         sendTapButton(touchBtnMode);
         if (touchBtnMode === 'right') { touchBtnMode = 'left'; if (els.tkRight) els.tkRight.classList.remove('active'); }
         lastTapAt = now; lastTapX = touchState.startX; lastTapY = touchState.startY;
-        focusIme();
+        // 点按画面不再自动唤起输入法（点哪儿都弹键盘很烦）：只有被控端点了输入框回传 text_focus，或点触屏栏「键盘」按钮才弹
       }
     }
   }
@@ -1084,7 +1138,7 @@ function sendMacDock() {
   if (!isControllable()) return toast('尚未取得控制权', true);
   if (!isMacTarget()) return;
   sendInput({ action: 'dock' });
-  toast('已调出被控 Mac 的 Dock（鼠标停在屏幕边缘，直接点 Dock 图标即可）');
+  // 结果由被控端回执（controller_notice → toast）：自动隐藏的 Dock 会弹出来；常驻显示的则会把指针移到 Dock 上
 }
 // 左右滑屏：Mac 接了多块显示器时切换查看 / 操作的那块屏；只有一块屏时切换 Mac 的桌面空间 / 全屏应用（等同三指左右滑）
 function switchScreenByGesture(dir) {
@@ -1105,7 +1159,7 @@ function switchScreenByGesture(dir) {
     return;
   }
   sendInput({ action: 'space', dir });
-  toast(dir === 'right' ? '已滑到右边的桌面 / 全屏应用' : '已滑到左边的桌面 / 全屏应用');
+  // 成功 / 只有 1 个桌面空间 / 已在最左边等结果，由被控端探测后回执提示
 }
 if (els.dockBtn) els.dockBtn.onclick = () => sendMacDock();
 if (els.displayPrevBtn) els.displayPrevBtn.onclick = () => switchScreenByGesture('left');
@@ -1418,7 +1472,7 @@ function showFilesView(on) {
   } else if (session) {
     els.overview.classList.add('hidden');
     els.session.classList.remove('hidden');
-    if (session.status === 'connected') focusIme();
+    if (session.status === 'connected' && !isTouchClient()) focusIme();
   } else {
     els.overview.classList.remove('hidden');
   }
@@ -2017,7 +2071,11 @@ if (els.touchBar) {
       else toast(next >= 3 ? `已放大 ${next}×：单指拖动画面，双击或再点「缩放」还原` : `已放大 ${next}×：单指拖动画面`);
       return;
     }
-    if (tk === 'keyboard') { focusIme(); toast('已唤起输入法，可直接打字（回车 / 退格 / Esc 用上方按钮）'); return; }
+    if (tk === 'keyboard') {
+      if (document.activeElement === els.ime) { try { els.ime.blur(); } catch {} toast('已收起键盘'); }
+      else { focusIme(); toast('已唤起键盘，可直接打字（回车 / 退格 / Esc 用上方按钮）；点它可再收起'); }
+      return;
+    }
     if (tk === 'max') { toggleMaximized(); return; }
     if (tk === 'dock') {
       if (!isMacTarget()) return;

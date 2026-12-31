@@ -133,7 +133,7 @@ const t0 = Date.now();
 try {
   console.log('== 启动 4 个实例 ==');
   let A = spawnNode('A', BASE);
-  let B = spawnNode('B', BASE + 10);
+  let B = spawnNode('B', BASE + 10, { RF_FAKE_TEXT_FOCUS: '1' });
   let C = spawnNode('C', BASE + 20);
   let D = spawnNode('D', BASE + 30);
   let selfA = await waitReady(A);
@@ -230,6 +230,13 @@ try {
     cA.cmd('input', { event: { action: 'dock' } });
     const fMac = await cA.waitAfter(curMac, x => x.type === 'frame', 7000, 'frame after mac actions').catch(() => null);
     ok('Mac 专属动作（space / dock）在非 macOS 被控端上被安全忽略、会话继续', !!fMac && (await apiSelf(B)).state === 'controlled');
+    // peer-v32：点击后若被控端焦点落到文本输入框，会回传 text_focus（手机端据此自动弹软键盘；点别处不弹）
+    const curTf = cA.cursor();
+    cA.cmd('input', { event: { action: 'move', x: 4, y: 4, viewWidth: frames1[0].width, viewHeight: frames1[0].height } });
+    cA.cmd('input', { event: { action: 'down', button: 'middle' } });
+    cA.cmd('input', { event: { action: 'up', button: 'middle' } });
+    const tfMsg = await cA.waitAfter(curTf, x => x.type === 'text_focus', 4000, 'text_focus').catch(() => null);
+    ok('点击后焦点在文本输入框时回传 text_focus（手机端据此自动弹键盘）', !!tfMsg);
   }
   await releaseVia(cA, selfB.deviceId);
   sb = await apiSelf(B);

@@ -34,7 +34,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v31';
+const VERSION = 'peer-v32';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -388,10 +388,13 @@ async function captureFrame(gen) {
       capStats.lastFrameAt = now;
       capStats.encodeMs = capStats.encodeMs ? capStats.encodeMs * 0.7 + encodeMs * 0.3 : encodeMs;
       capStats.captureMs = capStats.captureMs ? capStats.captureMs * 0.7 + captureMs * 0.3 : captureMs;
+      let frameCursor = null;
+      if (process.platform === 'darwin') { try { frameCursor = await macCursorNorm(r.display); } catch {} }
       conn.send({
         type: 'frame', seq: ++seq, ts: now, width: info.width, height: info.height,
         sourceWidth: state.sourceSize.width, sourceHeight: state.sourceSize.height,
-        display: r.display, viewOnly: r.viewOnly, stats: frameStats(), data: out.toString('base64')
+        display: r.display, viewOnly: r.viewOnly, stats: frameStats(), data: out.toString('base64'),
+        cursor: frameCursor
       });
       maybeAdapt(now, { bytes: out.length, buffered: preBuffered });
       nextDelay = Math.max(0, interval - (nowMs() - started) - TIMER_HALF_TICK);
@@ -518,7 +521,7 @@ pointerReady.then(p => {
   if (p) log('鼠标移动后端: CGWarp 原生助手');
   else if (process.platform === 'darwin') log('鼠标移动后端: nut-js（若鼠标无法移动，请执行 xcode-select --install 后重启）');
 });
-// ---------- macOS 专属：调起 Dock / 左右切换桌面空间（peer-v30） ----------
+// ---------- macOS 专属：调起 Dock / 左右切换桌面空间（peer-v30 起；v32 改为直接切空间 + 结果回执 + 光标） ----------
 let lastAutoDockAt = 0;
 function wakeMacActionFrames() {
   // Dock 弹出 / 空间切换有 200ms 左右的动画：补抓几帧，控制端不用等下一个帧周期就能看到结果
@@ -526,21 +529,102 @@ function wakeMacActionFrames() {
   setTimeout(wakeCapture, 280);
   setTimeout(wakeCapture, 760);
 }
-async function macShowDock(index, x) {
-  if (process.platform !== 'darwin') return false;
-  const helper = await pointerReady;
-  if (!helper || !helper.alive || typeof helper.dock !== 'function') return false;
-  const ok = await helper.dock(index | 0, x === undefined ? null : x);
-  if (ok) wakeMacActionFrames();
-  return ok;
+// 给控制端发一条「操作结果」提示（控制端控制台弹出 toast）
+function notifyController(conn, message, err = false) {
+  if (!conn || conn.closed) return;
+  try { conn.send({ type: 'controller_notice', message: String(message || ''), err: !!err }); } catch {}
 }
-async function macSwitchSpace(dir) {
-  if (process.platform !== 'darwin') return false;
+async function macHelper() {
+  if (process.platform !== 'darwin') return null;
   const helper = await pointerReady;
-  if (!helper || !helper.alive || typeof helper.space !== 'function') return false;
-  const ok = await helper.space(dir === 'left' ? 'left' : 'right');
-  if (ok) wakeMacActionFrames();
-  return ok;
+  return helper && helper.alive ? helper : null;
+}
+// 返回 'auto'（自动隐藏的 Dock 已唤出）| 'always'（Dock 常驻显示，已把鼠标移到 Dock 上）| null（失败）
+async function macShowDock(index, x) {
+  const helper = await macHelper();
+  if (!helper || typeof helper.dock !== 'function') return null;
+  const r = await helper.dock(index | 0, x === undefined ? null : x);
+  if (r) wakeMacActionFrames();
+  return r;
+}
+// macOS 虚拟键码表（DOM code → kVK_*）：nut-js 键盘注入在部分 macOS 上静默失效，改由原生助手直接 CGEventPost
+const MAC_VK = {
+  KeyA: 0x00, KeyS: 0x01, KeyD: 0x02, KeyF: 0x03, KeyH: 0x04, KeyG: 0x05, KeyZ: 0x06, KeyX: 0x07, KeyC: 0x08, KeyV: 0x09,
+  KeyB: 0x0B, KeyQ: 0x0C, KeyW: 0x0D, KeyE: 0x0E, KeyR: 0x0F, KeyY: 0x10, KeyT: 0x11, KeyO: 0x1F, KeyU: 0x20, KeyI: 0x22,
+  KeyP: 0x23, KeyL: 0x25, KeyJ: 0x26, KeyK: 0x28, KeyN: 0x2D, KeyM: 0x2E,
+  Digit1: 0x12, Digit2: 0x13, Digit3: 0x14, Digit4: 0x15, Digit5: 0x17, Digit6: 0x16, Digit7: 0x1A, Digit8: 0x1C, Digit9: 0x19, Digit0: 0x1D,
+  Equal: 0x18, Minus: 0x1B, BracketRight: 0x1E, BracketLeft: 0x21, Quote: 0x27, Semicolon: 0x29, Backslash: 0x2A, Comma: 0x2B,
+  Slash: 0x2C, Period: 0x2F, Backquote: 0x32,
+  Return: 0x24, Enter: 0x24, NumpadEnter: 0x4C, Tab: 0x30, Space: 0x31, Backspace: 0x33, Delete: 0x75, Escape: 0x35,
+  MetaLeft: 0x37, MetaRight: 0x36, ShiftLeft: 0x38, ShiftRight: 0x3C, AltLeft: 0x3A, AltRight: 0x3D,
+  ControlLeft: 0x3B, ControlRight: 0x3E, CapsLock: 0x39,
+  F1: 0x7A, F2: 0x78, F3: 0x63, F4: 0x76, F5: 0x60, F6: 0x61, F7: 0x62, F8: 0x64, F9: 0x65, F10: 0x6D, F11: 0x67, F12: 0x6F,
+  ArrowLeft: 0x7B, ArrowRight: 0x7C, ArrowDown: 0x7D, ArrowUp: 0x7E, Home: 0x73, End: 0x77, PageUp: 0x74, PageDown: 0x79,
+  Insert: 0x72, Help: 0x72, Numpad0: 0x52, Numpad1: 0x53, Numpad2: 0x54, Numpad3: 0x55, Numpad4: 0x56, Numpad5: 0x57,
+  Numpad6: 0x58, Numpad7: 0x59, Numpad8: 0x5B, Numpad9: 0x5C, NumpadDecimal: 0x41, NumpadMultiply: 0x43, NumpadAdd: 0x45,
+  NumpadSubtract: 0x4E, NumpadDivide: 0x4B
+};
+// 当前按住的修饰键 → 位掩码（1=Shift 2=Ctrl 4=Alt 8=Cmd）
+function macModifierFlags() {
+  let f = 0;
+  if (heldKeys.has('ShiftLeft') || heldKeys.has('ShiftRight')) f |= 1;
+  if (heldKeys.has('ControlLeft') || heldKeys.has('ControlRight')) f |= 2;
+  if (heldKeys.has('AltLeft') || heldKeys.has('AltRight')) f |= 4;
+  if (heldKeys.has('MetaLeft') || heldKeys.has('MetaRight')) f |= 8;
+  return f;
+}
+// 用原生助手发一个 macOS 按键（down=true 按下 / false 松开）；助手不可用返回 false 交由调用方回退 nut-js
+async function macKeyPress(code, down) {
+  const vk = MAC_VK[code];
+  if (vk === undefined) return false;
+  const helper = await macHelper();
+  if (!helper || typeof helper.key !== 'function') return false;
+  return await helper.key(down, vk, macModifierFlags());
+}
+async function macSwitchSpace(dir, conn) {
+  if (process.platform !== 'darwin') return false;
+  const d = dir === 'left' ? 'left' : 'right';
+  const side = d === 'right' ? '右边' : '左边';
+  const helper = await macHelper();
+  if (helper && typeof helper.spaceApi === 'function') {
+    const r = await helper.spaceApi(d);
+    if (r === 'ok') {
+      wakeMacActionFrames();
+      notifyController(conn, `已滑到${side}的桌面空间`);
+      return true;
+    }
+    if (r === 'single') {
+      notifyController(conn, '这台 Mac 当前显示器只有 1 个桌面空间，没有别的屏幕可以左右切换（可在「调度中心」里新建桌面空间）');
+      return false;
+    }
+    if (r === 'edge') {
+      notifyController(conn, `已经在最${d === 'right' ? '右' : '左'}边的桌面空间了`);
+      return false;
+    }
+    // 私有 API 不可用：回退到模拟 Control+←/→（需系统「调度中心」快捷键开启）
+  }
+  const arrowVk = d === 'right' ? 0x7C : 0x7B;
+  if (helper && typeof helper.key === 'function') {
+    await helper.key(true, 0x3B, 2);      // Control 按下
+    await helper.key(true, arrowVk, 2);   // → / ← 按下（带 Control 标志）
+    await helper.key(false, arrowVk, 2);
+    await helper.key(false, 0x3B, 0);     // Control 松开
+    wakeMacActionFrames();
+    notifyController(conn, `已滑到${side}的桌面空间（模拟 Control+${d === 'right' ? '→' : '←'}；若没反应请在 Mac「系统设置 → 键盘 → 键盘快捷键 → 调度中心」开启切换到${side}一个空间）`);
+    return true;
+  }
+  try {
+    const ctrl = mapKey('ControlLeft'), arrow = mapKey(d === 'right' ? 'ArrowRight' : 'ArrowLeft');
+    if (ctrl && arrow) {
+      await keyboard.pressKey(ctrl); await keyboard.pressKey(arrow);
+      await keyboard.releaseKey(arrow); await keyboard.releaseKey(ctrl);
+      wakeMacActionFrames();
+      notifyController(conn, `已模拟 Control+${d === 'right' ? '→' : '←'} 切到${side}的桌面空间（若没反应请在 Mac「系统设置 → 键盘 → 键盘快捷键 → 调度中心」开启）`);
+      return true;
+    }
+  } catch {}
+  notifyController(conn, `切换桌面空间失败：请在 Mac「系统设置 → 键盘 → 键盘快捷键 → 调度中心」开启「切换到${side}一个空间」`, true);
+  return false;
 }
 if (mouse) try { mouse.config.autoDelayMs = 0; } catch {}
 if (keyboard) try { keyboard.config.autoDelayMs = 0; } catch {}
@@ -564,7 +648,7 @@ async function pumpInput(conn) {
   try {
     while (inputQueue.length) {
       const ev = inputQueue.shift();
-      try { await applyInput(ev); }
+      try { await applyInput(ev, conn); }
       catch (err) {
         console.error('[fleet] input:', err.message);
         conn.send({ type: 'input_ack', ok: false, message: err.message, t0: ev.t0 || 0 });
@@ -580,7 +664,12 @@ async function pumpInput(conn) {
 async function releaseAllInputs() {
   inputQueue.length = 0;
   for (const code of [...heldKeys]) {
-    try { const k = mapKey(code); if (k) await keyboard.releaseKey(k); } catch {}
+    heldKeys.delete(code);
+    try {
+      if (!(await macKeyPress(code, false))) {
+        const k = mapKey(code); if (k) await keyboard.releaseKey(k);
+      }
+    } catch {}
   }
   heldKeys.clear();
   for (const b of [...heldButtons]) {
@@ -758,11 +847,102 @@ async function typeText(text) {
   await new Promise(r => setTimeout(r, 15));
   await pasteFromClipboard();
 }
-async function applyInput(ev) {
+// ---------- 探测被控端当前焦点是不是文本输入框（手机端只有点到远程输入框才自动弹软键盘） ----------
+// Windows：常驻一个 PowerShell + UIAutomation 进程，按行查询当前焦点控件类型（首次启动 1~3 秒，之后毫秒级）
+const WIN_FOCUS_PS = "$ErrorActionPreference='SilentlyContinue'; Add-Type -AssemblyName UIAutomationClient; Add-Type -AssemblyName UIAutomationTypes; while($true){ $line=[Console]::In.ReadLine(); if($null -eq $line){break}; if($line -eq 'q'){break}; $out='other'; try { $el=[System.Windows.Automation.AutomationElement]::FocusedElement; if($el){ $ct=$el.Current.ControlType.ProgrammaticName; if($ct -eq 'ControlType.Edit'){ $out='text'; $vp=$null; if($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$vp)){ if($vp.Current.IsReadOnly){ $out='other' } } } } } catch { $out='other' }; [Console]::Out.WriteLine($out); [Console]::Out.Flush() }";
+let winFocusProc = null, winFocusReq = null, winFocusBuf = '', winFocusDead = false;
+function windowsFocusQuery() {
+  return new Promise(resolve => {
+    if (winFocusDead || process.platform !== 'win32') return resolve('other');
+    if (winFocusProc) { try { winFocusProc.stdin.write('f\n'); } catch {} return handOver(); }
+    try {
+      const enc = Buffer.from(WIN_FOCUS_PS, 'utf16le').toString('base64');
+      const proc = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', enc], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+      winFocusProc = proc;
+      proc.on('error', () => { winFocusDead = true; winFocusProc = null; });
+      proc.on('exit', () => { if (winFocusProc === proc) winFocusProc = null; });
+      proc.stdin.on('error', () => {});
+      proc.stdout.setEncoding('utf8');
+      proc.stdout.on('data', chunk => {
+        winFocusBuf += chunk;
+        let idx;
+        while ((idx = winFocusBuf.indexOf('\n')) >= 0) {
+          const line = winFocusBuf.slice(0, idx).trim();
+          winFocusBuf = winFocusBuf.slice(idx + 1);
+          if (!winFocusReq) continue;
+          const r = winFocusReq; winFocusReq = null;
+          clearTimeout(r.timer);
+          r(line === 'text' ? 'text' : 'other');
+        }
+      });
+      try { proc.stdin.write('f\n'); } catch {}
+      handOver();
+    } catch { winFocusDead = true; resolve('other'); }
+    function handOver() {
+      if (winFocusReq) { const old = winFocusReq; winFocusReq = null; clearTimeout(old.timer); old('other'); }
+      const req = v => resolve(v);
+      // 首次要等 PowerShell 启动并加载 UIAutomation，给 8 秒；超时按「不是输入框」处理（可随时点手机上的「键盘」按钮）
+      req.timer = setTimeout(() => { if (winFocusReq === req) { winFocusReq = null; resolve('other'); } }, 8000);
+      winFocusReq = req;
+    }
+  });
+}
+async function probeTextFocus() {
+  if (process.env.RF_FAKE_TEXT_FOCUS === '1') return 'text';   // 仅冒烟测试用：模拟焦点在文本输入框
+  if (process.platform === 'darwin') {
+    const helper = await macHelper();
+    if (!helper || typeof helper.textFocus !== 'function') return 'other';
+    return (await helper.textFocus()) ? 'text' : 'other';
+  }
+  if (process.platform === 'win32') return windowsFocusQuery();
+  return 'other';
+}
+let focusProbeTimer = null, focusProbeConn = null;
+function scheduleTextFocusProbe(conn) {
+  if (!conn || conn.closed) return;
+  if (!state.control || state.control.conn !== conn) return;
+  focusProbeConn = conn;
+  if (focusProbeTimer) return;
+  focusProbeTimer = setTimeout(async () => {
+    focusProbeTimer = null;
+    const c = focusProbeConn; focusProbeConn = null;
+    if (!c || c.closed || !state.control || state.control.conn !== c) return;
+    try {
+      if (c.lastTextFocusAt && nowMs() - c.lastTextFocusAt < 150) return;  // 连续点击（按下+抬起各探测一次）合并
+      const r = await probeTextFocus();
+      if (r === 'text' && !c.closed) { c.lastTextFocusAt = nowMs(); c.send({ type: 'text_focus' }); }
+    } catch {}
+  }, 90);
+  try { focusProbeTimer.unref?.(); } catch {}
+}
+// ---------- macOS 远程画面里的鼠标指针位置（帧消息附带归一化坐标，控制台画出指针） ----------
+async function macCursorNorm(display) {
+  const helper = await macHelper();
+  if (!helper || typeof helper.pos !== 'function') return null;
+  const pos = await helper.pos();
+  if (!pos) return null;
+  const disp = state.monitors[display | 0];
+  const w = Number(disp?.width) || state.sourceSize.width || 0;
+  const h = Number(disp?.height) || state.sourceSize.height || 0;
+  if (!w || !h) return null;
+  const nx = (pos.x - (Number(disp?.x) || 0)) / w;
+  const ny = (pos.y - (Number(disp?.y) || 0)) / h;
+  if (nx < -0.02 || nx > 1.02 || ny < -0.02 || ny > 1.02) return null;  // 指针在别的显示器上：不画
+  return { x: Math.min(1, Math.max(0, nx)), y: Math.min(1, Math.max(0, ny)) };
+}
+
+async function applyInput(ev, conn) {
   if (!ev) return;
   // Mac 专属动作（dock / space）只用到原生指针助手，先于 nut-js 键鼠检查处理
-  if (ev.action === 'dock') { await macShowDock(render.display | 0); return; }
-  if (ev.action === 'space') { await macSwitchSpace(ev.dir); return; }
+  if (ev.action === 'dock') {
+    const index = render.display | 0;
+    const r = await macShowDock(index);
+    if (r === 'auto') notifyController(conn, '已调出 Mac 的 Dock（鼠标已停在 Dock 上，直接点图标即可）');
+    else if (r === 'always') notifyController(conn, 'Mac 的 Dock 是常驻显示，已把鼠标移到 Dock 上（画面中可见指针），直接点图标即可');
+    else if (process.platform === 'darwin') notifyController(conn, '调出 Dock 失败：被控 Mac 的原生鼠标助手不可用（请确认已安装 Xcode Command Line Tools 后重启 Remote Fleet）', true);
+    return;
+  }
+  if (ev.action === 'space') { await macSwitchSpace(ev.dir, conn); return; }
   if (!native.inputOk) throw nativeError('键鼠注入');
   const scaleX = state.sourceSize.width && ev.viewWidth ? state.sourceSize.width / ev.viewWidth : 1;
   const scaleY = state.sourceSize.height && ev.viewHeight ? state.sourceSize.height / ev.viewHeight : 1;
@@ -789,20 +969,27 @@ async function applyInput(ev) {
       if (!done) await mouse.setPosition(new Point(tx + offX, ty + offY));
       break;
     }
-    case 'down': { const b = ev.button || 'left'; heldButtons.add(b); await mouse.pressButton(buttonOf(b)); break; }
-    case 'up': { const b = ev.button || 'left'; heldButtons.delete(b); await mouse.releaseButton(buttonOf(b)); break; }
+    case 'down': { const b = ev.button || 'left'; heldButtons.add(b); await mouse.pressButton(buttonOf(b)); scheduleTextFocusProbe(conn); break; }
+    case 'up': { const b = ev.button || 'left'; heldButtons.delete(b); await mouse.releaseButton(buttonOf(b)); scheduleTextFocusProbe(conn); break; }
     case 'wheel':
       if (ev.deltaY > 0) await mouse.scrollDown(Math.min(10, Math.max(1, Math.round(Math.abs(ev.deltaY) / 100))));
       else if (ev.deltaY < 0) await mouse.scrollUp(Math.min(10, Math.max(1, Math.round(Math.abs(ev.deltaY) / 100))));
       break;
     case 'keyDown': {
+      // macOS：优先用原生助手按 macOS 虚拟键码注入（nut-js 键盘注入在部分 macOS 上静默失效，退格 / 回车 / 方向键都按不动）
+      if (MAC_VK[ev.code] !== undefined) {
+        heldKeys.add(ev.code);
+        if (await macKeyPress(ev.code, true)) break;
+        heldKeys.delete(ev.code);
+      }
       const key = mapKey(ev.code);
       if (key) { heldKeys.add(ev.code); await keyboard.pressKey(key); }
-      else if (ev.text && ev.text.length === 1) await keyboard.type(ev.text);
+      else if (ev.text && ev.text.length === 1) await (process.platform === 'darwin' ? typeText(ev.text) : keyboard.type(ev.text));
       break;
     }
     case 'keyUp': {
       heldKeys.delete(ev.code);
+      if (MAC_VK[ev.code] !== undefined && await macKeyPress(ev.code, false)) break;
       const key = mapKey(ev.code);
       if (key) await keyboard.releaseKey(key);
       break;
@@ -2707,8 +2894,18 @@ function onControllerMessage(msg) {
       sendConsole({
         type: 'frame', seq: msg.seq, ts: msg.ts, width: msg.width, height: msg.height,
         sourceWidth: msg.sourceWidth, sourceHeight: msg.sourceHeight, display: msg.display,
-        viewOnly: msg.viewOnly, stats: msg.stats, data: msg.data
+        viewOnly: msg.viewOnly, stats: msg.stats, data: msg.data, cursor: msg.cursor || null
       });
+      return;
+    }
+    case 'controller_notice': {
+      // 被控端对 Mac 专属动作（Dock / 左右滑屏）的结果回执：直接提示给控制台
+      if (msg.message) toastConsole(String(msg.message), !!msg.err);
+      return;
+    }
+    case 'text_focus': {
+      // 被控端点击后焦点落在文本输入框：转发给控制台，手机端据此自动弹出软键盘
+      sendConsole({ type: 'text_focus' });
       return;
     }
     case 'input_ack': {

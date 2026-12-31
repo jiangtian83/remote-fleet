@@ -7,11 +7,18 @@
 //   D <index> [x]    调起 Dock：把光标移到第 index 块显示器（主屏优先、其余按 x 排序）的
 //                    Dock 所在边缘（底部/左侧/右侧由 com.apple.dock orientation 决定）；
 //                    给了 x 则停在显示器内的 x 处（鼠标触边自动调 Dock 用），否则居中。
-//                    回复 ok / err
-//   S left|right     像 Mac 触控板三指左右滑一样切换桌面空间/全屏应用（Ctrl+←/→），回复 ok / err
+//                    回复 auto（自动隐藏的 Dock 已唤出）/ always（Dock 本来就是常驻显示）/ err
+//   S left|right     模拟 Control+←/→（切桌面空间 / 全屏应用，需系统快捷键开启），回复 ok / err
+//   N left|right     用 SkyLight 私有 API 直接切当前显示器的上一/下一个桌面空间（不依赖系统快捷键），
+//                    回复 ok / single（只有 1 个空间）/ edge（已在最左/最右）/ err
+//   K d|u|t <vk> <flags>  用 macOS 虚拟键码注入按键：d=按下 u=松开 t=点按；
+//                    flags 位掩码 1=Shift 2=Ctrl 4=Alt 8=Cmd 16=Fn；回复 ok / err
+//   F                查询当前前台焦点是否文本输入框（AX API），回复 text / other
 //   Q                退出
 #include <ApplicationServices/ApplicationServices.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -204,6 +211,154 @@ static void rfSwitchSpace(int right) {
   }
   CFRelease(src);
 }
+// Dock 是否「自动隐藏」（读 com.apple.dock 的 autohide）；0=常驻显示
+static int rfDockAutoHide(void) {
+  CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("autohide"), CFSTR("com.apple.dock"));
+  int r = 0;
+  if (v) {
+    if (CFGetTypeID(v) == CFBooleanGetTypeID()) r = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+    CFRelease(v);
+  }
+  return r;
+}
+// ---------- 直接用 SkyLight 私有 API 切换桌面空间（不依赖系统快捷键是否开启） ----------
+// 返回：1=已切换 0=这台显示器只有 1 个空间 -2=已在最左/最右没有可切的 -1=失败（回退键盘方式）
+static int rfSwitchSpaceApi(int right) {
+  void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+  if (!sl) return -1;
+  typedef int (*rf_main_conn_t)(void);
+  typedef CFArrayRef (*rf_copy_spaces_t)(int);
+  typedef int (*rf_set_space_t)(int, CFStringRef, uint64_t);
+  // 符号名在不同 macOS 版本里可能是 SLS*（SkyLight 新前缀）也可能是 CGS*（老前缀），两种都试
+  rf_main_conn_t cgsMain = (rf_main_conn_t)(dlsym(sl, "SLSMainConnectionID") ? dlsym(sl, "SLSMainConnectionID") : dlsym(sl, "CGSMainConnectionID"));
+  rf_copy_spaces_t cgsCopy = (rf_copy_spaces_t)(dlsym(sl, "SLSCopyManagedDisplaySpaces") ? dlsym(sl, "SLSCopyManagedDisplaySpaces") : dlsym(sl, "CGSCopyManagedDisplaySpaces"));
+  rf_set_space_t cgsSet = (rf_set_space_t)(dlsym(sl, "SLSManagedDisplaySetCurrentSpace") ? dlsym(sl, "SLSManagedDisplaySetCurrentSpace") : dlsym(sl, "CGSManagedDisplaySetCurrentSpace"));
+  if (!cgsMain || !cgsCopy || !cgsSet) { dlclose(sl); return -1; }
+  int cid = cgsMain();
+  CFArrayRef displays = cgsCopy(cid);
+  if (!displays) { dlclose(sl); return -1; }
+  int result = -1;
+  // 取鼠标所在显示器（取不到就按主屏处理）
+  CGDirectDisplayID curDid = CGMainDisplayID();
+  CGEventRef ev = CGEventCreate(NULL);
+  if (ev) {
+    CGPoint pt = CGEventGetLocation(ev);
+    CGDirectDisplayID did = 0; uint32_t n = 0;
+    if (CGGetDisplaysWithPoint(pt, 1, &did, &n) == kCGErrorSuccess && n > 0) curDid = did;
+    CFRelease(ev);
+  }
+  char uuidBuf[128] = {0};
+  CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(curDid);
+  if (uuid) {
+    CFStringRef us = CFUUIDCreateString(NULL, uuid);
+    if (us) { CFStringGetCString(us, uuidBuf, sizeof(uuidBuf), kCFStringEncodingUTF8); CFRelease(us); }
+    CFRelease(uuid);
+  }
+  CFIndex nd = CFArrayGetCount(displays);
+  for (CFIndex i = 0; i < nd; i++) {
+    CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(displays, i);
+    if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) continue;
+    CFStringRef ident = (CFStringRef)CFDictionaryGetValue(d, CFSTR("Display Identifier"));
+    char identBuf[128] = {0};
+    if (ident && CFGetTypeID(ident) == CFStringGetTypeID()) CFStringGetCString(ident, identBuf, sizeof(identBuf), kCFStringEncodingUTF8);
+    int match = (uuidBuf[0] && strcmp(identBuf, uuidBuf) == 0);
+    if (!match && curDid == CGMainDisplayID() && strcmp(identBuf, "Main") == 0) match = 1;
+    if (!match && nd == 1) match = 1;
+    if (!match) continue;
+    CFArrayRef spaces = (CFArrayRef)CFDictionaryGetValue(d, CFSTR("Spaces"));
+    CFDictionaryRef cur = (CFDictionaryRef)CFDictionaryGetValue(d, CFSTR("Current Space"));
+    if (!spaces || CFGetTypeID(spaces) != CFArrayGetTypeID() || !cur) { result = -1; break; }
+    CFNumberRef curNum = (CFNumberRef)CFDictionaryGetValue(cur, CFSTR("id64"));
+    int64_t curId = 0;
+    if (!curNum || !CFNumberGetValue(curNum, kCFNumberSInt64Type, &curId)) { result = -1; break; }
+    CFIndex ns = CFArrayGetCount(spaces), curIdx = -1;
+    for (CFIndex j = 0; j < ns; j++) {
+      CFDictionaryRef sp = (CFDictionaryRef)CFArrayGetValueAtIndex(spaces, j);
+      CFNumberRef sidRef = sp ? (CFNumberRef)CFDictionaryGetValue(sp, CFSTR("id64")) : NULL;
+      int64_t sid = 0;
+      if (sidRef && CFNumberGetValue(sidRef, kCFNumberSInt64Type, &sid) && sid == curId) { curIdx = j; break; }
+    }
+    if (curIdx < 0) { result = -1; break; }
+    if (ns <= 1) { result = 0; break; }
+    CFIndex tgt = curIdx + (right ? 1 : -1);
+    if (tgt < 0 || tgt >= ns) { result = -2; break; }
+    CFDictionaryRef tsp = (CFDictionaryRef)CFArrayGetValueAtIndex(spaces, tgt);
+    CFNumberRef tidRef = tsp ? (CFNumberRef)CFDictionaryGetValue(tsp, CFSTR("id64")) : NULL;
+    int64_t tid = 0;
+    if (!tidRef || !CFNumberGetValue(tidRef, kCFNumberSInt64Type, &tid)) { result = -1; break; }
+    int rc = -1;
+    if (uuidBuf[0]) {
+      CFStringRef us2 = CFStringCreateWithCString(NULL, uuidBuf, kCFStringEncodingUTF8);
+      if (us2) { rc = cgsSet(cid, us2, (uint64_t)tid); CFRelease(us2); }
+    }
+    if (rc != 0 && ident) rc = cgsSet(cid, ident, (uint64_t)tid);
+    result = (rc == 0) ? 1 : -1;
+    break;
+  }
+  CFRelease(displays);
+  dlclose(sl);
+  return result;
+}
+// ---------- 原始虚拟键码注入（nut-js 的键盘注入在部分 macOS 版本上无效，改由本助手直接 CGEventPost） ----------
+static void rfPostKey(int down, int vk, int flags) {
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  if (!src) return;
+  CGEventRef ev = CGEventCreateKeyboardEvent(src, (CGKeyCode)vk, down ? true : false);
+  if (ev) {
+    CGEventFlags f = 0;
+    if (flags & 1) f |= kCGEventFlagMaskShift;
+    if (flags & 2) f |= kCGEventFlagMaskControl;
+    if (flags & 4) f |= kCGEventFlagMaskAlternate;
+    if (flags & 8) f |= kCGEventFlagMaskCommand;
+    if (flags & 16) f |= kCGEventFlagMaskSecondaryFn;
+    CGEventSetFlags(ev, f);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+  }
+  CFRelease(src);
+}
+// ---------- 焦点是否文本输入框（手机端决定要不要自动弹软键盘） ----------
+static int rfFocusedIsText(void) {
+  int isText = 0;
+  AXUIElementRef sys = AXUIElementCreateSystemWide();
+  if (!sys) return 0;
+  AXUIElementSetMessagingTimeout(sys, 0.6f);
+  CFTypeRef appRef = NULL;
+  if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &appRef) == kAXErrorSuccess && appRef && CFGetTypeID(appRef) == AXUIElementGetTypeID()) {
+    // Chromium / Electron 默认不构建无障碍树：像 VoiceOver 一样先请求打开，否则拿到的焦点元素只是整块网页区域
+    AXUIElementSetAttributeValue((AXUIElementRef)appRef, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+    AXUIElementSetAttributeValue((AXUIElementRef)appRef, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+  }
+  CFTypeRef el = NULL;
+  AXError err = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &el);
+  if ((err != kAXErrorSuccess || !el) && appRef && CFGetTypeID(appRef) == AXUIElementGetTypeID()) {
+    err = AXUIElementCopyAttributeValue((AXUIElementRef)appRef, kAXFocusedUIElementAttribute, &el);
+  }
+  if (el) {
+    if (CFGetTypeID(el) == AXUIElementGetTypeID()) {
+      CFTypeRef role = NULL;
+      if (AXUIElementCopyAttributeValue((AXUIElementRef)el, kAXRoleAttribute, &role) == kAXErrorSuccess && role && CFGetTypeID(role) == CFStringGetTypeID()) {
+        char buf[64] = {0};
+        CFStringGetCString((CFStringRef)role, buf, sizeof(buf), kCFStringEncodingUTF8);
+        if (strcmp(buf, "AXTextField") == 0 || strcmp(buf, "AXTextArea") == 0 || strcmp(buf, "AXSearchField") == 0 || strcmp(buf, "AXComboBox") == 0) {
+          Boolean settable = false;
+          if (AXUIElementIsAttributeSettable((AXUIElementRef)el, kAXValueAttribute, &settable) == kAXErrorSuccess) isText = settable ? 1 : 0;
+          else isText = 1;
+        } else if (strcmp(buf, "AXWebArea") == 0 || strcmp(buf, "AXGroup") == 0 || strcmp(buf, "AXScrollArea") == 0) {
+          // 部分内嵌网页控件只暴露 AXGroup：同时可写 AXValue 与 AXSelectedTextRange 才算输入框
+          Boolean valSet = false, selSet = false;
+          if (AXUIElementIsAttributeSettable((AXUIElementRef)el, kAXValueAttribute, &valSet) == kAXErrorSuccess && valSet &&
+              AXUIElementIsAttributeSettable((AXUIElementRef)el, CFSTR("AXSelectedTextRange"), &selSet) == kAXErrorSuccess && selSet) isText = 1;
+        }
+        CFRelease(role);
+      }
+    }
+    CFRelease(el);
+  }
+  if (appRef) CFRelease(appRef);
+  CFRelease(sys);
+  return isText;
+}
 
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
@@ -215,8 +370,9 @@ int main(void) {
       double x = 0;
       int n = sscanf(line + 1, "%d %lf", &idx, &x);
       if (n >= 1) {
+        int autoHide = rfDockAutoHide();
         rfShowDock(idx, n >= 2, x);
-        puts("ok");
+        puts(autoHide ? "auto" : "always");
       } else {
         puts("err");
       }
@@ -224,6 +380,27 @@ int main(void) {
       if (strstr(line + 1, "left")) { rfSwitchSpace(0); puts("ok"); }
       else if (strstr(line + 1, "right")) { rfSwitchSpace(1); puts("ok"); }
       else puts("err");
+    } else if (cmd == 'N' || cmd == 'n') {
+      int right = strstr(line + 1, "right") ? 1 : 0;
+      int r = rfSwitchSpaceApi(right);
+      if (r == 1) puts("ok");
+      else if (r == 0) puts("single");
+      else if (r == -2) puts("edge");
+      else puts("err");
+    } else if (cmd == 'K' || cmd == 'k') {
+      char dir[16] = {0};
+      int vk = -1, flags = 0;
+      int n = sscanf(line + 1, "%15s %d %d", dir, &vk, &flags);
+      if (n >= 2 && vk >= 0 && vk < 128) {
+        if (dir[0] == 'd') { rfPostKey(1, vk, flags); puts("ok"); }
+        else if (dir[0] == 'u') { rfPostKey(0, vk, flags); puts("ok"); }
+        else if (dir[0] == 't') { rfPostKey(1, vk, flags); usleep(15000); rfPostKey(0, vk, flags); puts("ok"); }
+        else puts("err");
+      } else {
+        puts("err");
+      }
+    } else if (cmd == 'F' || cmd == 'f') {
+      puts(rfFocusedIsText() ? "text" : "other");
     } else if (cmd == 'M' || cmd == 'm') {
       double x = 0, y = 0;
       if (sscanf(line + 1, "%lf %lf", &x, &y) == 2) {

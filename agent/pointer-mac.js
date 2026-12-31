@@ -9,10 +9,11 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.join(__dirname, 'native', 'pointer-mac.c');
-// 文件名带版本后缀：助手源码升级后会自动重新编译，不会复用旧二进制（v3：Dock 调起 / 空间切换）
+// 文件名带版本后缀：助手源码升级后会自动重新编译，不会复用旧二进制
+// v4：Dock 调起区分自动隐藏/常驻、SkyLight 直接切桌面空间、原始键码注入、焦点是否输入框
 const BIN_CANDIDATES = [
-  path.join(__dirname, 'native', 'rf-pointer3'),
-  path.join(os.tmpdir(), `rf-pointer3-${process.arch}`)
+  path.join(__dirname, 'native', 'rf-pointer4'),
+  path.join(os.tmpdir(), `rf-pointer4-${process.arch}`)
 ];
 
 function isExecutable(p) {
@@ -91,12 +92,27 @@ function spawnHelper(bin) {
     ping: () => request('P', 800).then(line => line !== null),
     move: (x, y) => request(`M ${x} ${y}`, 400).then(line => line === 'ok'),
     // 调起 Dock：index=第几块显示器，x=显示器内的 x 坐标（不传则居中）
+    // 返回 'auto'（自动隐藏的 Dock 已唤出）/ 'always'（Dock 常驻显示，已把鼠标移到 Dock 上）/ null（失败）
     dock: (index = 0, x = null) => request(
       (x === null || x === undefined) ? `D ${Number(index) || 0}` : `D ${Number(index) || 0} ${Math.round(Number(x))}`,
       1400
-    ).then(line => line === 'ok'),
-    // 左右切换桌面空间 / 全屏应用（同 Mac 触控板左右滑）
+    ).then(line => (line === 'auto' || line === 'always' || line === 'ok') ? (line === 'ok' ? 'auto' : line) : null),
+    // 模拟 Control+←/→ 切桌面空间 / 全屏应用（系统快捷键方式，回退用）
     space: (dir) => request(`S ${dir === 'left' ? 'left' : 'right'}`, 1000).then(line => line === 'ok'),
+    // SkyLight 直接切桌面空间：'ok' | 'single'（只有 1 个空间）| 'edge'（已在最左/最右）| null（失败）
+    spaceApi: (dir) => request(`N ${dir === 'left' ? 'left' : 'right'}`, 1600)
+      .then(line => (line === 'ok' || line === 'single' || line === 'edge') ? line : null),
+    // 原始键码注入：down=true/false；flags 位掩码 1=Shift 2=Ctrl 4=Alt 8=Cmd 16=Fn
+    key: (down, vk, flags = 0) => request(`K ${down ? 'd' : 'u'} ${Number(vk) | 0} ${Number(flags) | 0}`, 800).then(line => line === 'ok'),
+    keyTap: (vk, flags = 0) => request(`K t ${Number(vk) | 0} ${Number(flags) | 0}`, 800).then(line => line === 'ok'),
+    // 当前光标位置（全局屏幕坐标，points）；失败返回 null
+    pos: () => request('P', 300).then(line => {
+      if (!line) return null;
+      const m = /^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$/.exec(String(line).trim());
+      return m ? { x: Number(m[1]), y: Number(m[2]) } : null;
+    }),
+    // 当前前台焦点是否文本输入框（决定手机是否自动弹软键盘）
+    textFocus: () => request('F', 900).then(line => line === 'text'),
     type: (text) => request(`T ${Buffer.from(String(text), 'utf8').toString('base64')}`, 3000).then(line => line === 'ok'),
     close() {
       try { child.stdin.write('Q\n'); } catch {}
