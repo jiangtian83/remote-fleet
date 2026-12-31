@@ -448,3 +448,21 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
 /* 缩放后的画面用 transform 平移；触屏手势在 app.js 里处理（单指平移、双指捏合） */
 .stage { overflow: hidden; }
 .stage canvas { will-change: transform; transform-origin: 50% 50%; }
+
+/* ---------- peer-v27：手机主控说明条 + 横屏全屏（控制会话铺满整屏并避开刘海/手势条） ---------- */
+.mobile-notice { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a; font-size: 13px; line-height: 1.7; }
+.mobile-notice b { color: #1d4ed8; }
+.client-mobile.in-session .workspace { padding: 0; }
+.client-mobile.in-session .session { height: 100vh; height: 100dvh; min-height: 0; }
+.client-mobile.in-session .session.maximized { padding: 0; height: 100vh; height: 100dvh; }
+.client-mobile.in-session .session.maximized .session-bar, .client-mobile.in-session .session.maximized .session-sub { display: none; }
+.client-mobile.in-session .session:fullscreen { width: 100vw; height: 100vh; height: 100dvh; padding: 0; }
+.client-mobile.in-session .session-bar { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; gap: 6px; margin-bottom: 4px; }
+.client-mobile.in-session .session-bar button { flex: none; padding: 6px 9px; font-size: 12px; }
+.client-mobile.in-session .session-bar .spacer { display: none; }
+.client-mobile.in-session .session-sub { display: none; }
+.client-mobile.in-session .stage { padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); border-radius: 0; }
+.client-mobile.in-session .touch-bar { padding: 4px calc(4px + env(safe-area-inset-right)) calc(4px + env(safe-area-inset-bottom)) calc(4px + env(safe-area-inset-left)); }
+@media (orientation: landscape) {
+  .client-mobile.in-session .touch-bar button { padding: 7px 10px; font-size: 12px; min-width: 40px; }
+}

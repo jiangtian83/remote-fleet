@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v26'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v27'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -30,7 +30,7 @@ const els = {
   mobileRotateBtn: $('mobileRotateBtn'), mobileKickBtn: $('mobileKickBtn'), mobileUrls: $('mobileUrls'),
   phoneToggleBtn: $('phoneToggleBtn'), phoneState: $('phoneState'), phoneBody: $('phoneBody'), phoneCode: $('phoneCode'),
   phoneRotateBtn: $('phoneRotateBtn'), phoneUrls: $('phoneUrls'), phoneList: $('phoneList'),
-  clipChkLabel: $('clipChkLabel'), touchBar: $('touchBar'), tkRight: $('tkRight'), tkZoom: $('tkZoom'),
+  clipChkLabel: $('clipChkLabel'), touchBar: $('touchBar'), tkRight: $('tkRight'), tkZoom: $('tkZoom'), tkMax: $('tkMax'), mobileNotice: $('mobileNotice'),
   codeModalTitle: $('codeModalTitle'), codeModalDesc: $('codeModalDesc'),
   filesView: $('filesView'), fileShareChk: $('fileShareChk'), filesRefresh: $('filesRefresh'),
   fileDevices: $('fileDevices'), myDiskList: $('myDiskList'),
@@ -289,6 +289,7 @@ function renderSelf() {
     els.queueNote.classList.remove('hidden');
     els.queueNote.textContent = `另有 ${self.queue} 台设备正在排队等待接管`;
   } else els.queueNote.classList.add('hidden');
+  renderMobileNotice();
   renderManualPeers();
 }
 function renderManualPeers() {
@@ -517,6 +518,7 @@ async function clipAction(peer, dir, code = '') {
 
 function startConnect(peer, opts = {}) {
   showSessionLocal(peer, 'connecting');
+  enterMobileTheater(true); // 手机端：自动全屏 + 尝试锁定横屏（必须在点按的手势内触发）
   sendCmd('connect', { peerId: peer.id, code: opts.code || '', viewOnly: !!opts.viewOnly });
 }
 
@@ -572,6 +574,8 @@ function renderSession(m) {
   for (const b of [els.clipBtn, els.clipChkLabel, els.uploadBtn, els.filesBtn]) if (b) b.classList.toggle('hidden', phoneSess);
   if (phoneSess) els.filesPanel.classList.add('hidden');
   if (els.touchBar) els.touchBar.classList.toggle('hidden', !document.body.classList.contains('has-touch'));
+  const tkVO = els.touchBar && els.touchBar.querySelector('button[data-tk="viewonly"]');
+  if (tkVO) tkVO.classList.toggle('active', !!session.viewOnly);
   // 显示器下拉（仅变化时重建）
   const mons = session.monitors || [];
   const sig = mons.map(x => `${x.index}:${x.width}x${x.height}:${x.primary ? 1 : 0}`).join('|') + '@' + (session.display || 0);
@@ -592,7 +596,7 @@ function renderSession(m) {
   }
   updateStatsText(session.stats);
   if (st === 'connected' && !wasActive) {
-    if (!isFilesOpen()) focusIme();
+    if (!isFilesOpen() && !isTouchClient()) focusIme();
     requestAnimationFrame(fitStage);
     if (!session._clipHint) {
       session._clipHint = true;
@@ -971,37 +975,96 @@ function releasePressedKeys() {
 els.ime.addEventListener('blur', releasePressedKeys);
 window.addEventListener('blur', releasePressedKeys);
 
-// ---------- 全屏 ----------
+// ---------- 全屏 / 手机横屏全屏 ----------
 let cssMax = false;
+function isTouchClient() { return document.body.classList.contains('has-touch'); }
 function applyMaxState(on) {
   els.session.classList.toggle('maximized', on);
   els.maxBtn.textContent = on ? '还原' : '全屏';
-  els.fsExit.classList.toggle('hidden', !on);
+  els.fsExit.classList.toggle('hidden', !on || isTouchClient());
+  if (els.tkMax) els.tkMax.textContent = on ? '退出全屏' : '横屏全屏';
   requestAnimationFrame(fitStage);
-  if (on) focusIme();
+  if (on && !isTouchClient()) focusIme();
+}
+function exitFullscreenAndUnlock() {
+  try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch {}
+  try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch {}
+}
+// 横屏锁定：Android Chrome 在全屏下支持；iOS Safari 等不支持时提示用户把手机横过来
+function lockLandscape(auto) {
+  if (!isTouchClient()) return Promise.resolve(false);
+  let p = null;
+  try {
+    if (screen.orientation && typeof screen.orientation.lock === 'function') p = screen.orientation.lock('landscape');
+  } catch { p = null; }
+  if (p && typeof p.then === 'function') {
+    return p.then(() => {
+      if (auto) toast('横屏全屏：双击 / 双指捏合放大画面，放大后单指拖动；点底部「退出全屏」还原');
+      return true;
+    }).catch(() => {
+      if (auto) toast('已铺满屏幕：把手机横过来即可横屏显示（当前浏览器不能自动锁定方向；「添加到主屏幕」后更沉浸）');
+      return false;
+    });
+  }
+  if (auto) toast('已铺满屏幕：把手机横过来即可横屏显示（当前浏览器不能自动锁定方向；「添加到主屏幕」后更沉浸）');
+  return Promise.resolve(false);
+}
+// 进入手机会话时自动全屏并尝试锁定横屏（requestFullscreen 必须在用户点按的手势里触发）
+function enterMobileTheater(auto) {
+  if (!isTouchClient() || !els.session || !session) return;
+  const req = els.session.requestFullscreen || els.session.webkitRequestFullscreen;
+  const cssFallback = () => { if (session) { cssMax = true; applyMaxState(true); requestAnimationFrame(fitStage); } };
+  if (!document.fullscreenElement && req) {
+    try {
+      const p = req.call(els.session, { navigationUI: 'hide' });
+      // 全屏被拒（权限 / 浏览器限制）时退化为「占满可视区域」的 CSS 全屏，至少把浏览器栏以外的空间都留给画面
+      if (p && typeof p.catch === 'function') p.catch(cssFallback);
+    } catch { cssFallback(); }
+  } else if (!req) {
+    // iOS Safari 等不支持元素全屏：同样用 CSS 占满（添加到主屏幕后可获得真全屏）
+    cssFallback();
+  }
+  // 方向锁定要等全屏生效后再调
+  setTimeout(() => lockLandscape(auto), 180);
 }
 function setMaximized(on) {
   if (!on) {
     cssMax = false;
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    exitFullscreenAndUnlock();
     applyMaxState(false);
   } else applyMaxState(true);
 }
 async function toggleMaximized() {
   if (!session) return;
-  if (document.fullscreenElement) { try { await document.exitFullscreen(); } catch {} return; }
+  if (document.fullscreenElement) { exitFullscreenAndUnlock(); return; }
   if (cssMax) { cssMax = false; applyMaxState(false); return; }
   try {
-    if (els.session.requestFullscreen) { await els.session.requestFullscreen({ navigationUI: 'hide' }); return; }
-  } catch {}
+    const req = els.session.requestFullscreen || els.session.webkitRequestFullscreen;
+    if (req) {
+      await req.call(els.session, { navigationUI: 'hide' });
+      if (isTouchClient()) await lockLandscape(false);
+      return;
+    }
+  } catch { /* 浏览器拒绝元素全屏：退化为 CSS 全屏（尤其 iOS Safari） */ }
   cssMax = true; applyMaxState(true);
+  if (isTouchClient()) lockLandscape(false);
 }
 document.addEventListener('fullscreenchange', () => {
   if (document.fullscreenElement === els.session) { cssMax = true; applyMaxState(true); }
-  else { cssMax = false; applyMaxState(false); }
+  else {
+    cssMax = false; applyMaxState(false);
+    try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch {}
+  }
 });
 els.fsExit.onclick = ev => { ev.stopPropagation(); setMaximized(false); };
-window.addEventListener('resize', () => requestAnimationFrame(fitStage));
+let lastPortrait = window.innerHeight >= window.innerWidth;
+window.addEventListener('resize', () => {
+  const portrait = window.innerHeight >= window.innerWidth;
+  // 竖屏 ↔ 横屏切换：还原缩放，让整块远端桌面重新适应新方向
+  if (portrait !== lastPortrait && session) { lastPortrait = portrait; try { resetViewZoom(); } catch {} }
+  requestAnimationFrame(fitStage);
+});
+window.addEventListener('orientationchange', () => requestAnimationFrame(() => { try { resetViewZoom(); } catch {} fitStage(); }));
 window.addEventListener('keydown', ev => {
   if (ev.key === 'F11' && session) { ev.preventDefault(); toggleMaximized(); }
   else if (ev.key === 'Escape' && cssMax && !document.fullscreenElement) setMaximized(false);
@@ -1615,6 +1678,20 @@ function applyClientKind(mobile) {
   try { coarse = matchMedia('(pointer: coarse)').matches || ('ontouchstart' in window); } catch {}
   if (coarse || client.mobile) document.body.classList.add('has-touch');
   if (client.mobile && els.navQuit) els.navQuit.classList.add('hidden');
+  renderMobileNotice();
+}
+// 手机端醒目标注：手机只是代替这台电脑当主控（本机控制台的远程界面），不是手机自己在控制别人
+function renderMobileNotice() {
+  const box = els.mobileNotice;
+  if (!box) return;
+  box.classList.toggle('hidden', !client.mobile);
+  if (!client.mobile) { box._html = ''; box.innerHTML = ''; return; }
+  const nm = (self && self.name) || '这台电脑';
+  const html = `📱 <b>手机 = 「${escapeHtml(nm)}」的主控界面（代替这台电脑）</b>：下面的设备列表、连接码、配对关系、中继与安全开关都属于电脑「${escapeHtml(nm)}」，手机只负责显示画面和转发点击 / 键盘，本身不发现、不配对、也不直接连接其他电脑。` +
+    `<br>电脑关机或关闭「手机接入」后手机立即断开。进入控制后自动<b>横屏全屏</b>：双击 / 双指捏合放大，放大后单指拖动查看其他区域。`;
+  if (box._html === html) return;
+  box._html = html;
+  box.innerHTML = html;
 }
 function renderMobileBox() {
   if (!els.mobileToggleBtn || !mobileInfo) return;
@@ -1765,6 +1842,14 @@ if (els.touchBar) {
     }
     if (tk === 'keyboard') { focusIme(); toast('已唤起输入法，可直接打字（回车 / 退格 / Esc 用上方按钮）'); return; }
     if (tk === 'max') { toggleMaximized(); return; }
+    if (tk === 'viewonly') {
+      if (!session) return;
+      const next = !session.viewOnly;
+      sendCmd('set_view_only', { on: next });
+      btn.classList.toggle('active', next);
+      toast(next ? '仅查看已开启：只显示画面，不再向对方发送键鼠' : '仅查看已关闭：可继续操作');
+      return;
+    }
     if (tk === 'right') {
       touchBtnMode = touchBtnMode === 'right' ? 'left' : 'right';
       els.tkRight.classList.toggle('active', touchBtnMode === 'right');

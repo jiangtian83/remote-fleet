@@ -34,7 +34,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v26';
+const VERSION = 'peer-v27';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -3342,8 +3342,9 @@ function mobileAuthValue(req, url) {
 }
 function consoleAllowed(req, url) { return isLoopback(req) || (cfg.mobileConsole && !!mobileAuthValue(req, url)); }
 function mobileForbidden(res, msg) {
+  const nm = String(cfg.name || '这台电脑').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Remote Fleet</title><body style="font:15px/1.7 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif;padding:28px;color:#1e293b"><b>无法访问</b><p>${msg}</p></body>`);
+  res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Remote Fleet</title><body style="font:15px/1.7 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif;padding:28px;color:#1e293b"><b>无法访问</b><p>${msg}</p><p style="color:#64748b;font-size:13px">提示：手机接入只是让手机浏览器<b>代替电脑「${nm}」当主控</b>（打开这台电脑的控制台）；设备列表、连接码、配对与中继都由电脑端负责，手机本身不直接连接其他电脑。</p></body>`);
 }
 // 本机所有可用的局域网 / 组网 IPv4（含 Tailscale 100.x 等虚拟网卡），用于生成手机接入地址
 function lanIPv4List() {

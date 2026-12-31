@@ -165,7 +165,7 @@ try {
 
   const page = await fetch(`${GW}/`, { headers: { cookie: cookies } });
   const pageHtml = await page.text();
-  ok('带 Cookie 经中继可打开手机控制台页面', page.status === 200 && pageHtml.includes('touchBar') && pageHtml.includes('app.js?v=peer-v25'));
+  ok('带 Cookie 经中继可打开手机控制台页面', page.status === 200 && pageHtml.includes('touchBar') && /app\.js\?v=peer-v\d+/.test(pageHtml) && pageHtml.includes('mobileNotice'));
   const selfViaRelay = await fetch(`${GW}/api/self`, { headers: { cookie: cookies } });
   const selfJson = await selfViaRelay.json().catch(() => ({}));
   ok('带 Cookie 经中继可读取电脑接口', selfViaRelay.status === 200 && selfJson.deviceId === selfA0.deviceId && /^peer-v/.test(selfJson.version || ''), selfJson.version);
