@@ -20,6 +20,8 @@ import {
 } from './identity.js';
 import { createGuard } from './guard.js';
 import { createUpdater, DEFAULT_UPDATE_URL, parseBuild } from './updater.js';
+import { qrSvg } from './qr.js';
+import { createPhoneService } from './phone.js';
 import { createFsService } from './fs.js';
 import {
   sanitizeShare, listDir as listShareDir, openForRead as openShareForRead, listDisks, diskShareIdFor, DEFAULT_EXCLUDES as SHARE_DEFAULT_EXCLUDES, normRel
@@ -30,7 +32,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v23';
+const VERSION = 'peer-v24';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -135,6 +137,10 @@ function loadConfig() {
   if (!/^\d{6}$/.test(String(cfg.code || ''))) cfg.code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
   cfg.port = Number(process.env.RF_PORT) || Number(cfg.port) || 17600;
   cfg.consolePort = Number(process.env.RF_CONSOLE_PORT) || Number(cfg.consolePort) || (cfg.port + 1);
+  // 手机接入（控制端）：默认关闭；开启后控制台额外监听 0.0.0.0 的独立端口，必须携带访问码/令牌才能访问
+  cfg.mobilePort = Number(process.env.RF_MOBILE_PORT) || Number(cfg.mobilePort) || (cfg.consolePort + 1);
+  cfg.mobileConsole = process.env.RF_MOBILE === '0' ? false : !!cfg.mobileConsole;
+  if (!/^[a-f0-9]{32}$/.test(String(cfg.mobileToken || ''))) cfg.mobileToken = crypto.randomBytes(16).toString('hex');
   cfg.relay = !!cfg.relay;
   cfg.blockInbound = !!cfg.blockInbound;
   cfg.viewOnly = !!cfg.viewOnly;
@@ -2391,6 +2397,11 @@ async function refreshLanProbing() {
     }
   }
 }
+const phoneService = createPhoneService({
+  cfg, saveConfig, log, lanIPv4List, getProto: () => PROTO,
+  onChange: () => { try { broadcastState(); } catch {} }
+});
+
 function peerList() {
   const now = nowMs();
   const map = new Map();
@@ -2441,6 +2452,8 @@ function peerList() {
       group: isGroupMember(e.id)
     });
   }
+  // 手机被控端（Android App 主动连入）作为独立类型的设备列出：不参与版本比较与文件/剪贴板互读
+  for (const p of phoneService.peers()) out.push(p);
   out.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   // 网内/已配对设备版本比自己新 → 立即触发更新检查，不用等 10 分钟定时轮询
   try {
@@ -2542,6 +2555,10 @@ async function beginController(peer, opts = {}) {
   }, 8000);
 }
 async function openPeerLink(peer) {
+  if (peer && peer.kind === 'phone') {
+    try { return await phoneService.openLink(peer.id); }
+    catch (err) { throw new Error('手机连接失败：' + (err.message || '手机未连接')); }
+  }
   const errors = [];
   // 1) 直连（本地局域网发现 / 手动添加）；RF_FORCE_RELAY 仅用于自动化测试模拟“NAT 后无直连”
   // 仅尝试本地发现或手动添加的地址；中继目录带来的对方局域网地址跨网段不可达，直接跳过，避免无谓超时。
@@ -2599,6 +2616,7 @@ function onControllerMessage(msg) {
         ctl.viewOnly = !!msg.viewOnly; ctl.queuePos = 0;
         if (Array.isArray(msg.monitors) && msg.monitors.length) ctl.monitors = msg.monitors;
         if (Number(msg.idleTimeoutMs)) ctl.idleTimeoutMs = Number(msg.idleTimeoutMs);
+        if (ctl.path === 'phone') { ctl.clipAuto = false; ctl.clipSync = false; } // 手机被控端：不启用剪贴板/文件协议
         const startLevel = (wasRecovering || ctl.path === 'relay') ? 0 : 1; // 断线恢复或中继：从低档重起再自动升
         sendToControllerSubscribe({ level: startLevel, reset: true });
         if (ctl.clipAuto) startCtlClipWatcher();   // 默认开启：双向剪贴板自动互通
@@ -3282,6 +3300,55 @@ function isLoopback(req) {
   const a = req.socket.remoteAddress || '';
   return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
 }
+// ---------- 手机接入（控制端）：访问令牌 / 短访问码 / Cookie ----------
+const mobileClients = new Set(); // 当前通过手机接入连上来的控制台 WebSocket
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function safeEqualStr(a, b) {
+  const x = Buffer.from(String(a)); const y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+function mobileTokenMatch(v) { return !!v && /^[a-f0-9]{32}$/.test(String(v)) && safeEqualStr(v, cfg.mobileToken); }
+// 短访问码：令牌的 sha256 前 8 位（大写十六进制），便于手机手动输入，关闭手机接入即失效
+function mobileCode() { return sha(cfg.mobileToken).slice(0, 8).toUpperCase(); }
+function mobileAuthValue(req, url) {
+  const c = parseCookies(req).rf_mobile;
+  if (mobileTokenMatch(c)) return cfg.mobileToken;
+  const t = url.searchParams.get('t');
+  if (mobileTokenMatch(t)) return cfg.mobileToken;
+  const code = String(url.searchParams.get('c') || '').trim().toUpperCase();
+  if (code && safeEqualStr(code, mobileCode())) return cfg.mobileToken;
+  return '';
+}
+function consoleAllowed(req, url) { return isLoopback(req) || (cfg.mobileConsole && !!mobileAuthValue(req, url)); }
+function mobileForbidden(res, msg) {
+  res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Remote Fleet</title><body style="font:15px/1.7 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif;padding:28px;color:#1e293b"><b>无法访问</b><p>${msg}</p></body>`);
+}
+// 本机所有可用的局域网 / 组网 IPv4（含 Tailscale 100.x 等虚拟网卡），用于生成手机接入地址
+function lanIPv4List() {
+  const out = [];
+  const ifs = os.networkInterfaces();
+  for (const name of Object.keys(ifs)) {
+    for (const a of ifs[name] || []) {
+      if (a.family !== 'IPv4' || a.internal) continue;
+      if (/^169\.254\./.test(a.address)) continue;
+      if (/^172\.(1[6-9]|2\d|3[01])\./.test(a.address) && /docker|veth|br-|virbr|vmnet|vbox|hyper-v|wsl|utun|tun/i.test(name)) continue;
+      out.push({ name, ip: a.address });
+    }
+  }
+  const vname = /vmnet|vbox|virtual|vmware|hyper-v|vethernet|docker|br-|virbr|wsl|loopback|tailscale|zerotier|^zt|utun|^tun\d|^wg/i;
+  const rank = (n, ip) => (vname.test(n) ? 10 : 0) + (ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : ip.startsWith('100.') ? 3 : 4);
+  out.sort((a, b) => rank(a.name, a.ip) - rank(b.name, b.ip) || a.ip.localeCompare(b.ip));
+  return out;
+}
 function readBody(req, limit = 64 * 1024) {
   return new Promise((resolve, reject) => {
     let body = '', size = 0;
@@ -3492,10 +3559,27 @@ function releasePressedKeysSend() {
   }
 }
 
-const consoleServer = http.createServer(async (req, res) => {
+async function consoleHandle(req, res) {
   const url = new URL(req.url, 'http://localhost');
   try {
-    if (!isLoopback(req)) return json(res, 403, { ok: false, error: 'forbidden' });
+    if (!isLoopback(req)) {
+      if (!cfg.mobileConsole) return mobileForbidden(res, '手机接入未开启：请在电脑端控制台的「设置 → 手机接入」里开启后重新扫码。');
+      const auth = mobileAuthValue(req, url);
+      const entry = url.searchParams.get('t') || url.searchParams.get('c');
+      if (!auth) {
+        if (entry) await new Promise(r => setTimeout(r, 400)); // 减缓访问码试探
+        return mobileForbidden(res, '访问码无效或已失效（关闭手机接入后旧链接会失效），请在电脑端控制台重新扫码。');
+      }
+      // 扫码 / 访问码进入：写入 HttpOnly Cookie 后跳到不带参数的地址，地址栏不留令牌
+      if (entry && (url.pathname === '/' || url.pathname === '/index.html') && req.method === 'GET') {
+        res.writeHead(302, {
+          'Set-Cookie': `rf_mobile=${cfg.mobileToken}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 24 * 3600}`,
+          'Cache-Control': 'no-store', Location: '/'
+        });
+        res.end();
+        return;
+      }
+    }
     const p = url.pathname;
     if (req.method === 'GET' && STATIC.has(p)) {
       const [file, type] = STATIC.get(p);
@@ -3585,6 +3669,18 @@ const consoleServer = http.createServer(async (req, res) => {
       if (body.fileShare !== false) await ensureAutoShares();
       return json(res, 200, r);
     }
+    if (req.method === 'GET' && p === '/api/mobile') return json(res, 200, mobileInfo(isLoopback(req)));
+    if (req.method === 'POST' && p === '/api/mobile') {
+      if (!isLoopback(req)) return json(res, 403, { ok: false, error: '手机接入开关只能在电脑本机控制台操作' });
+      const body = await readBody(req);
+      return json(res, 200, await mobileAction(body));
+    }
+    if (req.method === 'GET' && p === '/api/phone') return json(res, 200, phoneService.info(isLoopback(req)));
+    if (req.method === 'POST' && p === '/api/phone') {
+      if (!isLoopback(req)) return json(res, 403, { ok: false, error: '手机被控端设置只能在电脑本机控制台操作' });
+      const body = await readBody(req);
+      return json(res, 200, await phoneService.action(body));
+    }
     if (req.method === 'POST' && p === '/api/code') {
       const body = await readBody(req);
       if (body.action === 'temp') return json(res, 200, { ok: true, ...rotateTempCode(body.minutes) });
@@ -3671,7 +3767,8 @@ const consoleServer = http.createServer(async (req, res) => {
   } catch (err) {
     json(res, 500, { ok: false, error: err.message });
   }
-});
+}
+const consoleServer = http.createServer(consoleHandle);
 const STATIC = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
@@ -3684,16 +3781,100 @@ const STATIC = new Map([
 const consoleWss = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024, perMessageDeflate: false });
 const BOOT_AT = Date.now();
 let earlyTabRefresh = false; // 启动后首个连入的控制台标签只刷新一次（升级重启后把旧页面换成新版页面）
-consoleServer.on('upgrade', (req, socket, head) => {
+function handleConsoleUpgrade(req, socket, head) {
   try {
-    const { pathname } = new URL(req.url, 'http://localhost');
-    if (pathname !== '/console' || !isLoopback(req)) { socket.destroy(); return; }
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname !== '/console' || !consoleAllowed(req, url)) { socket.destroy(); return; }
     consoleWss.handleUpgrade(req, socket, head, ws => consoleWss.emit('connection', ws, req));
   } catch { socket.destroy(); }
-});
-consoleWss.on('connection', ws => {
+}
+consoleServer.on('upgrade', handleConsoleUpgrade);
+
+// ---------- 手机接入（控制端）：独立监听 0.0.0.0 的 HTTP 端口，仅带访问码/令牌可访问 ----------
+const mobileServer = http.createServer(consoleHandle);
+mobileServer.on('upgrade', handleConsoleUpgrade);
+function mobileListening() { return !!(mobileServer.listening && mobileServer.address()); }
+function startMobileServer(attempt = 0) {
+  return new Promise((resolve, reject) => {
+    if (!cfg.mobileConsole) return resolve(0);
+    if (mobileListening()) return resolve(mobileServer.address().port);
+    let port = Number(cfg.mobilePort) || (state.consolePort + 1);
+    if (attempt === 0 && (port === cfg.port || port === state.consolePort)) port = state.consolePort + 2;
+    const onErr = err => {
+      mobileServer.removeListener('listening', onOk);
+      if (err.code === 'EADDRINUSE' && attempt < 12) { cfg.mobilePort = port + 1; startMobileServer(attempt + 1).then(resolve, reject); }
+      else reject(err);
+    };
+    const onOk = () => {
+      mobileServer.removeListener('error', onErr);
+      cfg.mobilePort = mobileServer.address().port; saveConfig(cfg);
+      log(`手机接入已开启：端口 ${cfg.mobilePort}（访问码 ${mobileCode()}）`);
+      resolve(cfg.mobilePort);
+    };
+    mobileServer.once('error', onErr);
+    mobileServer.once('listening', onOk);
+    mobileServer.listen(port, '0.0.0.0');
+  });
+}
+function kickMobileClients(reason = 'kicked') {
+  if (!mobileClients.size) return;
+  for (const ws of [...mobileClients]) {
+    try { ws.send(JSON.stringify({ type: 'close_tab', reason })); } catch {}
+    try { ws.close(1000, reason); } catch {}
+  }
+  mobileClients.clear();
+}
+function stopMobileServer() {
+  kickMobileClients('mobile-off');
+  return new Promise(resolve => {
+    if (!mobileServer.listening) return resolve();
+    mobileServer.close(() => resolve());
+    try { mobileServer.closeAllConnections?.(); } catch {}
+    setTimeout(resolve, 500);
+  });
+}
+function mobileInfo(loopback = true) {
+  const port = cfg.mobilePort;
+  const base = { ok: true, enabled: !!cfg.mobileConsole, port, clients: mobileClients.size, isMobile: !loopback, running: mobileListening() };
+  if (!loopback) return base;
+  const code = mobileCode();
+  const urls = lanIPv4List().map(x => {
+    const url = `http://${x.ip}:${port}/?c=${code}`;
+    return { name: x.name, ip: x.ip, url, plain: `http://${x.ip}:${port}`, qr: qrSvg(url, { pixel: 4, alt: `手机接入 ${x.ip}` }) };
+  });
+  return { ...base, code, urls };
+}
+async function mobileAction(body) {
+  if (body.action === 'kick') { kickMobileClients('kicked'); return { ...mobileInfo(true), kicked: true }; }
+  if (body.rotate) {
+    cfg.mobileToken = crypto.randomBytes(16).toString('hex'); saveConfig(cfg);
+    kickMobileClients('code-rotated');
+    return mobileInfo(true);
+  }
+  if (body.enabled === true) {
+    cfg.mobileConsole = true; saveConfig(cfg);
+    try { await startMobileServer(); } catch (err) {
+      cfg.mobileConsole = false; saveConfig(cfg);
+      return { ...mobileInfo(true), ok: false, error: '手机接入开启失败：' + (err.message || err) };
+    }
+    broadcastState();
+    return mobileInfo(true);
+  }
+  if (body.enabled === false) {
+    cfg.mobileConsole = false;
+    cfg.mobileToken = crypto.randomBytes(16).toString('hex'); // 关闭即更换令牌，旧链接/旧 Cookie 全部失效
+    saveConfig(cfg);
+    await stopMobileServer();
+    broadcastState();
+    return mobileInfo(true);
+  }
+  return mobileInfo(true);
+}
+consoleWss.on('connection', (ws, req) => {
   ws._alive = true;
   ws.on('pong', () => { ws._alive = true; });
+  ws._mobile = !!(req && !isLoopback(req));
+  if (ws._mobile) mobileClients.add(ws);
   consoleClients.add(ws);
   // 自动升级重启后，旧标签页会在约 1.2 秒内自动重连，但它内存里还是旧版页面（可能没有新增的按钮/列表）；
   // 启动后 3 秒内连入的第一个控制台标签刷新一次，让它加载新版本页面（只刷新一次，不会反复刷新）。
@@ -3703,7 +3884,10 @@ consoleWss.on('connection', ws => {
   }
   console.log('[fleet] console connected');
   try {
-    ws.send(JSON.stringify({ type: 'init', self: selfInfo(), settings: publicSettings(), peers: peerList(), controller: ctlSnapshot() }));
+    ws.send(JSON.stringify({
+      type: 'init', self: selfInfo(), settings: publicSettings(), peers: peerList(), controller: ctlSnapshot(),
+      client: { mobile: ws._mobile }
+    }));
   } catch {}
   ws.on('message', async raw => {
     let msg; try { msg = JSON.parse(raw.toString('utf8')); } catch { return; }
@@ -3712,7 +3896,7 @@ consoleWss.on('connection', ws => {
     if (!fn) return;
     try { await fn(msg); } catch (err) { toastConsole('操作失败：' + err.message, true); }
   });
-  ws.on('close', () => { consoleClients.delete(ws); });
+  ws.on('close', () => { consoleClients.delete(ws); mobileClients.delete(ws); });
   ws.on('error', () => {});
 });
 
@@ -3851,6 +4035,8 @@ try {
   if (cp === hp) cp = hp + 1;
   state.consolePort = await listenConsole(cp);
   cfg.consolePort = state.consolePort; saveConfig(cfg);
+  if (cfg.mobileConsole) await startMobileServer().catch(err => log(`手机接入启动失败：${err.message}`));
+  if (cfg.phoneLink) await phoneService.start().catch(err => log(`手机被控端接入启动失败：${err.message}`));
 } catch (err) {
   console.error('[fleet] 启动失败:', err.message);
   process.exit(1);
@@ -3863,6 +4049,8 @@ log('');
 log(`  Remote Fleet 一体端 ${VERSION} (${process.platform}/${process.arch})`);
 log(`  本机: ${cfg.name}   设备 ID: ${cfg.deviceId}   连接码: ${cfg.code}`);
 log(`  控制台(仅本机): http://127.0.0.1:${state.consolePort}`);
+if (cfg.mobileConsole) log(`  手机接入(控制端): 端口 ${cfg.mobilePort}（访问码 ${mobileCode()}，仅带码可访问）`);
+if (cfg.phoneLink) log(`  手机被控端接入: 端口 ${cfg.phonePort}（配对码 ${cfg.phoneCode}，需 Android App 连接）`);
 log(`  节点服务(wss): ${cfg.port}（/peer 直连, /relay 中继）  UDP 发现: ${DISC_PORT}`);
 log(`  中继能力: ${cfg.relay ? '已开启' : '未开启（可在控制台打开）'}   禁止接管: ${cfg.blockInbound ? '是' : '否'}   仅查看: ${cfg.viewOnly ? '是' : '否'}`);
 log(`  文件互读: ${cfg.fileShare !== false ? `开（已配对设备可只读浏览本机 ${(cfg.shares || []).filter(s => s.enabled !== false).length} 个磁盘/目录）` : '关'}`);
@@ -3879,6 +4067,8 @@ function shutdown() {
   log('退出');
   try { closeConsoleTabs('stopped'); } catch {}
   try { fsSvc.closeAll(); } catch {}
+  try { phoneService.stop(); } catch {}
+  try { stopMobileServer(); } catch {}
   try { guard.stop(); } catch {}
   try { stopClipWatcher(); } catch {}
   try { clipHelper?.child?.kill(); } catch {}

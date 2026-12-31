@@ -2,7 +2,10 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#ffffff">
   <title>Remote Fleet · 一体端</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
@@ -78,7 +81,7 @@
           <button id="qualityBtn" title="自动升降档 / 锁定最高档">画质：自动</button>
           <button id="viewOnlyBtn" title="只查看画面，不发送键鼠">仅查看：关</button>
           <button id="clipBtn" title="再手动把本机剪贴板（文字 / 图片 / 复制的文件）发一次到被控端">发送剪贴板</button>
-          <label class="chk" title="默认开启：你在本机复制的文字 / 图片 / 文件会自动进入被控端剪贴板，到被控机直接按 Ctrl+V / ⌘V 粘贴；被控机复制的也会自动同步回本机剪贴板"><input type="checkbox" id="clipSyncChk">剪贴板互通</label>
+          <label class="chk" id="clipChkLabel" title="默认开启：你在本机复制的文字 / 图片 / 文件会自动进入被控端剪贴板，到被控机直接按 Ctrl+V / ⌘V 粘贴；被控机复制的也会自动同步回本机剪贴板"><input type="checkbox" id="clipSyncChk">剪贴板互通</label>
           <button id="uploadBtn">上传文件</button>
           <button id="filesBtn">下载文件</button>
           <button id="maxBtn" title="全屏 / 还原（F11）">全屏</button>
@@ -103,6 +106,20 @@
           <div id="dropHint" class="drop-hint hidden">松开鼠标：上传到被控端 received/（≤50MB）</div>
         </div>
         <div id="uploadBar" class="upload-bar hidden"><div id="uploadFill"></div><span id="uploadText"></span></div>
+        <div id="touchBar" class="touch-bar hidden" aria-label="触屏操作栏">
+          <button id="tkRight" data-tk="right" title="下一次点按改为鼠标右键">右键</button>
+          <button data-tk="esc" title="Esc">Esc</button>
+          <button data-tk="tab" title="Tab">Tab</button>
+          <button data-tk="enter" title="回车">↵</button>
+          <button data-tk="backspace" title="退格">⌫</button>
+          <button data-tk="ctrl" title="粘滞 Ctrl：下一次点按/按键带上 Ctrl">Ctrl</button>
+          <button data-tk="alt" title="粘滞 Alt：下一次点按/按键带上 Alt">Alt</button>
+          <button data-tk="wheelup" title="向上滚动">▲</button>
+          <button data-tk="wheeldown" title="向下滚动">▼</button>
+          <button id="tkKb" data-tk="keyboard" title="唤起输入法">键盘</button>
+          <button id="tkMax" data-tk="max" title="全屏 / 还原">全屏</button>
+          <button id="tkLeave" data-tk="leave" class="danger" title="释放控制">释放</button>
+        </div>
       </div>
 
       <div id="filesView" class="files-view hidden">
@@ -168,6 +185,40 @@
         <input id="optPublic" type="text" placeholder="如 relay.example.com:17600" autocomplete="off" spellcheck="false">
         <button id="savePublicBtn" class="mini">保存</button>
       </div>
+      <div id="mobileSec" class="desktop-only">
+        <div class="side-section">手机接入（用手机浏览器操控本机设备）</div>
+        <div class="phone-box">
+          <div class="phone-actions">
+            <button id="mobileToggleBtn" class="mini primary">开启手机接入</button>
+            <span id="mobileState" class="meta">未开启</span>
+          </div>
+          <div id="mobileBody" class="hidden">
+            <div class="mobile-code">访问码 <b id="mobileCode">—</b>
+              <button id="mobileRotateBtn" class="mini" title="更换访问码，旧链接与已连接的手机立即失效">换码</button>
+              <button id="mobileKickBtn" class="mini" title="断开所有已连接的手机">全部断开</button>
+            </div>
+            <div id="mobileUrls" class="mobile-urls"></div>
+            <div class="phone-tip">手机与电脑连同一 Wi-Fi 后，用手机相机/微信扫上面的二维码即可打开控制台（或在手机浏览器输入地址并填访问码）。外网使用请两端安装 Tailscale 等组网工具后选 100.x 的地址。<br>只有带访问码或已扫过码的手机能访问；关闭手机接入会立即更换令牌，旧链接和旧连接全部失效。手机端只负责画面与操作，设备发现、中继与加密都在电脑上完成。</div>
+          </div>
+        </div>
+      </div>
+      <div id="phoneSec" class="desktop-only">
+        <div class="side-section">手机被控端（电脑操控 Android 手机）</div>
+        <div class="phone-box">
+          <div class="phone-actions">
+            <button id="phoneToggleBtn" class="mini primary">开启手机被控端</button>
+            <span id="phoneState" class="meta">未开启</span>
+          </div>
+          <div id="phoneBody" class="hidden">
+            <div class="mobile-code">配对码 <b id="phoneCode">—</b>
+              <button id="phoneRotateBtn" class="mini" title="更换配对码（已配对的手机不受影响）">换码</button>
+            </div>
+            <div id="phoneUrls" class="mobile-urls"></div>
+            <div id="phoneList" class="phone-list"></div>
+            <div class="phone-tip">Android 手机安装「Remote Fleet 被控端」App（源码在 GitHub 仓库 android/ 目录，用 Android Studio 编译安装），在 App 里填写上面的「地址」和「配对码」即可接入；手机上需授权屏幕录制、无障碍服务与通知权限。接入后手机作为一台设备出现在上方列表，点「远程控制」即可操作。仅限可信局域网 / 组网（如 Tailscale），默认关闭。</div>
+          </div>
+        </div>
+      </div>
       <div class="side-section">手动添加设备 / 中继（跨网段）</div>
       <div class="manual-row">
         <input id="manualAddr" type="text" placeholder="IP 或 IP:端口" autocomplete="off" spellcheck="false">
@@ -229,6 +280,6 @@
 
   <input type="file" id="fileInput" class="hidden">
   <div id="toast" class="toast hidden"></div>
-  <script type="module" src="/app.js?v=peer-v23"></script>
+  <script type="module" src="/app.js?v=peer-v24"></script>
 </body>
 </html>

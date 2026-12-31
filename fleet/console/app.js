@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v23'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v24'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -26,6 +26,11 @@ const els = {
   toast: $('toast'),
   tabDevices: $('tabDevices'), tabFiles: $('tabFiles'), navSettings: $('navSettings'), navQuit: $('navQuit'),
   settingsPanel: $('settingsPanel'), settingsBackdrop: $('settingsBackdrop'), settingsClose: $('settingsClose'),
+  mobileToggleBtn: $('mobileToggleBtn'), mobileState: $('mobileState'), mobileBody: $('mobileBody'), mobileCode: $('mobileCode'),
+  mobileRotateBtn: $('mobileRotateBtn'), mobileKickBtn: $('mobileKickBtn'), mobileUrls: $('mobileUrls'),
+  phoneToggleBtn: $('phoneToggleBtn'), phoneState: $('phoneState'), phoneBody: $('phoneBody'), phoneCode: $('phoneCode'),
+  phoneRotateBtn: $('phoneRotateBtn'), phoneUrls: $('phoneUrls'), phoneList: $('phoneList'),
+  clipChkLabel: $('clipChkLabel'), touchBar: $('touchBar'), tkRight: $('tkRight'),
   codeModalTitle: $('codeModalTitle'), codeModalDesc: $('codeModalDesc'),
   filesView: $('filesView'), fileShareChk: $('fileShareChk'), filesRefresh: $('filesRefresh'),
   fileDevices: $('fileDevices'), myDiskList: $('myDiskList'),
@@ -41,6 +46,9 @@ let updateInfo = null;
 let peers = [];
 let controller = { state: 'idle' };
 let codes = { code: '', temp: [] };
+let client = { mobile: false };   // 是否通过「手机接入」访问（手机浏览器 / 外网组网）
+let mobileInfo = null;
+let phoneInfo = null;
 let session = null;          // 最近一次 session 事件（合并）
 let pendingPeer = null;      // 正在连接/接管的设备
 let composing = false;
@@ -150,7 +158,9 @@ function handleServerMessage(m) {
     case 'init':
       self = m.self; settings = m.settings || {}; peers = m.peers || []; controller = m.controller || controller;
       updateInfo = self.update || updateInfo;
+      if (m.client) applyClientKind(!!m.client.mobile);
       renderSelf(); renderSettings(); renderUpdate(); renderPeers();
+      if (!client.mobile) { refreshMobileInfo(); refreshPhoneInfo(); }
       break;
     case 'state':
       self = m.self; settings = m.settings || settings; peers = m.peers || []; controller = m.controller || controller;
@@ -378,7 +388,7 @@ function renderPeers() {
   els.empty.classList.toggle('hidden', list.length > 0);
   els.peerHint.textContent = list.length ? `共 ${list.length} 台` : '';
   const sig = JSON.stringify([self?.state, self?.controlling?.targetName || '', self?.deviceId,
-    list.map(p => [p.id, p.online, p.state, p.name, p.os, p.screen?.width, p.screen?.height, p.latency, JSON.stringify(p.paths), p.relay, p.version, p.paired])]);
+    list.map(p => [p.id, p.online, p.state, p.name, p.os, p.screen?.width, p.screen?.height, p.latency, JSON.stringify(p.paths), p.relay, p.version, p.paired, p.kind || '']) ]);
   if (sig === lastGridSig) return;
   lastGridSig = sig;
   els.grid.innerHTML = '';
@@ -390,7 +400,7 @@ function renderPeers() {
     preview.className = 'preview';
     const mon = document.createElement('div'); mon.className = 'mon';
     const osTag = document.createElement('div'); osTag.className = 'os-tag';
-    osTag.textContent = `${(p.os || '?').toUpperCase()}${p.arch ? ' · ' + p.arch : ''}`;
+    osTag.textContent = p.kind === 'phone' ? 'ANDROID · 手机被控端' : `${(p.os || '?').toUpperCase()}${p.arch ? ' · ' + p.arch : ''}`;
     preview.append(mon, osTag);
     const pstate = document.createElement('span');
     pstate.className = 'pstate ' + (p.online ? p.state : 'offline');
@@ -409,9 +419,11 @@ function renderPeers() {
     sub.textContent = `${p.os || '?'} · ${p.screen?.width || '?'}×${p.screen?.height || '?'}${p.monitors > 1 ? ' · ' + p.monitors + ' 屏' : ''}`;
     info.append(name, sub);
     body.append(info);
+    const isPhone = p.kind === 'phone';
     const pathRow = document.createElement('div'); pathRow.className = 'path-row';
-    pathRow.innerHTML = pathTags(p)
-      + (p.compatible === false ? '' : p.paired ? '<span class="path-tag lan">已配对 · 磁盘可互读</span>' : '<span class="path-tag">未配对</span>');
+    pathRow.innerHTML = isPhone
+      ? '<span class="path-tag phone">手机 App 接入</span><span class="path-tag lan">已配对</span>'
+      : pathTags(p) + (p.compatible === false ? '' : p.paired ? '<span class="path-tag lan">已配对 · 磁盘可互读</span>' : '<span class="path-tag">未配对</span>');
     const actions = document.createElement('div');
     actions.className = 'card-actions';
     const btnFiles = document.createElement('button');
@@ -421,10 +433,10 @@ function renderPeers() {
     btnFiles.onclick = ev => { ev.stopPropagation(); openFilesForPeer(p); };
     const btnCtl = document.createElement('button');
     btnCtl.className = 'primary';
-    btnCtl.textContent = !p.online ? '远程控制' : p.compatible === false ? '需升级' : p.state !== 'idle' ? '排队控制' : '远程控制';
+    btnCtl.textContent = isPhone ? (p.online ? '远程控制' : '离线') : !p.online ? '远程控制' : p.compatible === false ? '需升级' : p.state !== 'idle' ? '排队控制' : '远程控制';
     btnCtl.disabled = !usable;
     btnCtl.onclick = ev => { ev.stopPropagation(); requestControl(p); };
-    actions.append(btnFiles, btnCtl);
+    if (isPhone) actions.append(btnCtl); else actions.append(btnFiles, btnCtl);
     const clipActions = document.createElement('div');
     clipActions.className = 'clip-actions';
     const btnClipPush = document.createElement('button');
@@ -440,7 +452,8 @@ function renderPeers() {
     clipActions.append(btnClipPush, btnClipPull);
     preview.onclick = () => requestControl(p);
     name.onclick = () => requestControl(p);
-    card.append(preview, body, pathRow, actions, clipActions);
+    card.append(preview, body, pathRow, actions);
+    if (!isPhone) card.append(clipActions);
     els.grid.append(card);
   }
 }
@@ -452,7 +465,8 @@ function requestControl(peer) {
   if (self.state === 'controlled') return toast('本机正被远程控制中，不能反向控制他人', true);
   if (controller.state !== 'idle') return toast('本机正在控制其他设备，请先退出当前会话', true);
   pendingPeer = peer;
-  if (trusted.includes(peer.id)) startConnect(peer, {});
+  // 手机被控端接入时已用配对码校验过，无需再输入 6 位连接码
+  if (peer.kind === 'phone' || trusted.includes(peer.id)) startConnect(peer, {});
   else openCodeModal(peer);
 }
 function openCodeModal(peer, purpose = 'control') {
@@ -535,7 +549,7 @@ function renderSession(m) {
   // 路径徽标
   if (session.path) {
     els.badgePath.classList.remove('hidden');
-    els.badgePath.textContent = session.path === 'relay' ? '中继线路（E2E 加密）' : session.path === 'lan' ? '局域网直连' : '直连';
+    els.badgePath.textContent = session.path === 'relay' ? '中继线路（E2E 加密）' : session.path === 'phone' ? '手机 App 直连' : session.path === 'lan' ? '局域网直连' : '直连';
     els.badgePath.className = 'badge ' + (session.path === 'relay' ? '' : 'ok');
   } else els.badgePath.classList.add('hidden');
   els.badgeViewOnly.classList.toggle('hidden', !session.viewOnly);
@@ -551,6 +565,11 @@ function renderSession(m) {
   els.qualityBtn.textContent = session.lockMax ? '画质：锁定最高' : '画质：自动';
   els.viewOnlyBtn.textContent = session.viewOnly ? '仅查看：开' : '仅查看：关';
   els.clipSyncChk.checked = !!(session.clipSync || session.clipAuto);
+  // 手机被控端：不支持文件上传/下载与剪贴板协议，隐藏对应按钮；触屏设备显示底部操作栏
+  const phoneSess = p.kind === 'phone';
+  for (const b of [els.clipBtn, els.clipChkLabel, els.uploadBtn, els.filesBtn]) if (b) b.classList.toggle('hidden', phoneSess);
+  if (phoneSess) els.filesPanel.classList.add('hidden');
+  if (els.touchBar) els.touchBar.classList.toggle('hidden', !document.body.classList.contains('has-touch'));
   // 显示器下拉（仅变化时重建）
   const mons = session.monitors || [];
   const sig = mons.map(x => `${x.index}:${x.width}x${x.height}:${x.primary ? 1 : 0}`).join('|') + '@' + (session.display || 0);
@@ -597,6 +616,8 @@ function updateStatsText(st, rtt) {
 }
 function closeSessionUI(showOverview = true) {
   session = null;
+  resetTouchBar();
+  if (els.touchBar) els.touchBar.classList.add('hidden');
   pendingPeer = null;
   releasePressedKeys();
   composing = false;
@@ -789,8 +810,8 @@ els.stage.addEventListener('touchend', ev => {
     const p = toViewCoords(touchState.startX, touchState.startY);
     if (p) {
       sendInput({ action: 'move', ...p });
-      sendInput({ action: 'down', button: 'left' });
-      setTimeout(() => sendInput({ action: 'up', button: 'left' }), 40);
+      sendTapButton(touchBtnMode);
+      if (touchBtnMode === 'right') { touchBtnMode = 'left'; if (els.tkRight) els.tkRight.classList.remove('active'); }
     }
     focusIme();
   }
@@ -1371,6 +1392,7 @@ function openSettings() {
   settingsRendered = false;
   renderSettings();
   syncAudit(true);
+  if (!client.mobile) { refreshMobileInfo(); refreshPhoneInfo(); }
 }
 function closeSettings() { els.settingsPanel.classList.add('hidden'); }
 els.navSettings.onclick = openSettings;
@@ -1468,6 +1490,173 @@ els.manualBtn.onclick = async () => {
 };
 els.manualAddr.addEventListener('keydown', ev => { if (ev.key === 'Enter') els.manualBtn.click(); });
 
+// ---------- 手机接入（控制端）与手机被控端（Android App）----------
+function applyClientKind(mobile) {
+  client.mobile = !!mobile;
+  document.body.classList.toggle('client-mobile', client.mobile);
+  let coarse = false;
+  try { coarse = matchMedia('(pointer: coarse)').matches || ('ontouchstart' in window); } catch {}
+  if (coarse || client.mobile) document.body.classList.add('has-touch');
+  if (client.mobile && els.navQuit) els.navQuit.classList.add('hidden');
+}
+function renderMobileBox() {
+  if (!els.mobileToggleBtn || !mobileInfo) return;
+  const on = !!mobileInfo.enabled;
+  els.mobileToggleBtn.textContent = on ? '关闭手机接入' : '开启手机接入';
+  els.mobileToggleBtn.classList.toggle('primary', !on);
+  els.mobileToggleBtn.classList.toggle('danger', on);
+  els.mobileState.textContent = on ? `已开启 · 端口 ${mobileInfo.port}${mobileInfo.clients ? ` · 已连接 ${mobileInfo.clients} 台手机` : ''}` : '未开启';
+  els.mobileBody.classList.toggle('hidden', !on);
+  if (!on) return;
+  els.mobileCode.textContent = mobileInfo.code || '—';
+  const urls = mobileInfo.urls || [];
+  const sig = JSON.stringify(urls.map(u => [u.ip, u.url, mobileInfo.port]));
+  if (renderMobileBox._sig === sig) return;
+  renderMobileBox._sig = sig;
+  if (!urls.length) { els.mobileUrls.innerHTML = '<div class="phone-tip">未检测到局域网地址：请先连接 Wi-Fi / 有线网络（外网请用 Tailscale 等组网后重新打开本面板）。</div>'; return; }
+  els.mobileUrls.innerHTML = urls.map(u => `<div class="phone-qr"><div class="qr-box">${u.qr}</div><div class="qr-info"><b>${escapeHtml(u.ip)}</b><small>${escapeHtml(u.name || '')}</small><small>${escapeHtml(u.plain || '')}</small></div></div>`).join('');
+}
+async function refreshMobileInfo() {
+  if (client.mobile) return;
+  try { const r = await fetch('/api/mobile').then(x => x.json()); if (r && r.ok) { mobileInfo = r; renderMobileBox(); } } catch {}
+}
+function renderPhoneBox() {
+  if (!els.phoneToggleBtn || !phoneInfo) return;
+  const on = !!phoneInfo.enabled;
+  els.phoneToggleBtn.textContent = on ? '关闭手机被控端' : '开启手机被控端';
+  els.phoneToggleBtn.classList.toggle('primary', !on);
+  els.phoneToggleBtn.classList.toggle('danger', on);
+  els.phoneState.textContent = on ? `已开启 · 端口 ${phoneInfo.port}${phoneInfo.phones?.length ? ` · 在线 ${phoneInfo.phones.length} 台` : ''}` : '未开启';
+  els.phoneBody.classList.toggle('hidden', !on);
+  if (!on) return;
+  els.phoneCode.textContent = phoneInfo.code || '—';
+  const urls = phoneInfo.urls || [];
+  const sig = JSON.stringify([urls.map(u => [u.addr, u.url]), phoneInfo.paired, phoneInfo.phones, phoneInfo.code, phoneInfo.port]);
+  if (renderPhoneBox._sig === sig) return;
+  renderPhoneBox._sig = sig;
+  els.phoneUrls.innerHTML = urls.length
+    ? urls.map(u => `<div class="phone-qr"><div class="qr-box">${u.qr}</div><div class="qr-info"><b>${escapeHtml(u.addr)}</b><small>${escapeHtml(u.name || '')}</small><small>手机 App 填写此地址 + 配对码</small></div></div>`).join('')
+    : '<div class="phone-tip">未检测到局域网地址：请先连接 Wi-Fi / 有线网络。</div>';
+  const paired = phoneInfo.paired || [];
+  els.phoneList.innerHTML = paired.length
+    ? paired.map(p => `<div class="m-item"><span class="m-info"><span class="mtag ${p.online ? 'relay' : 'off'}">${p.online ? '在线' : '离线'}</span><b>${escapeHtml(p.name || 'Android 手机')}</b></span><button class="mini" data-remove="${escapeHtml(p.id)}">移除</button></div>`).join('')
+    : '<div class="phone-tip">还没有手机接入：在手机上打开 App 填写上方地址与配对码。</div>';
+  els.phoneList.querySelectorAll('button[data-remove]').forEach(btn => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const r = await postJson('/api/phone', { remove: btn.dataset.remove });
+      if (r.ok) { phoneInfo = r; renderPhoneBox(); toast('已移除该手机'); }
+      else { btn.disabled = false; toast(r.error || '移除失败', true); }
+    };
+  });
+}
+async function refreshPhoneInfo() {
+  if (client.mobile) return;
+  try { const r = await fetch('/api/phone').then(x => x.json()); if (r && r.ok) { phoneInfo = r; renderPhoneBox(); } } catch {}
+}
+if (els.mobileToggleBtn) {
+  els.mobileToggleBtn.onclick = async () => {
+    const want = !(mobileInfo && mobileInfo.enabled);
+    if (want && !confirm('开启手机接入？\n\n开启后，同一局域网（或已组网）里拿到访问码/二维码的手机浏览器可以操作本机控制台（包括控制其他电脑）。不用时请及时关闭。')) return;
+    els.mobileToggleBtn.disabled = true;
+    const r = await postJson('/api/mobile', { enabled: want });
+    els.mobileToggleBtn.disabled = false;
+    if (!r.ok) return toast(r.error || '操作失败', true);
+    mobileInfo = r; renderMobileBox._sig = ''; renderMobileBox();
+    toast(want ? '手机接入已开启：用手机扫二维码即可打开控制台' : '手机接入已关闭，旧链接与已连接手机全部失效');
+  };
+  els.mobileRotateBtn.onclick = async () => {
+    const r = await postJson('/api/mobile', { rotate: true });
+    if (r.ok) { mobileInfo = r; renderMobileBox._sig = ''; renderMobileBox(); toast('访问码已更换：旧链接失效，需重新扫码'); }
+    else toast(r.error || '操作失败', true);
+  };
+  els.mobileKickBtn.onclick = async () => {
+    const r = await postJson('/api/mobile', { action: 'kick' });
+    if (r.ok) { mobileInfo = r; renderMobileBox(); toast('已断开所有手机'); }
+    else toast(r.error || '操作失败', true);
+  };
+  els.phoneToggleBtn.onclick = async () => {
+    const want = !(phoneInfo && phoneInfo.enabled);
+    if (want && !confirm('开启手机被控端接入？\n\n开启后，局域网内装有被控端 App 并知道配对码的手机可以主动连入，出现在设备列表里由你控制。仅在可信网络使用，不用时请关闭。')) return;
+    els.phoneToggleBtn.disabled = true;
+    const r = await postJson('/api/phone', { enabled: want });
+    els.phoneToggleBtn.disabled = false;
+    if (!r.ok) return toast(r.error || '操作失败', true);
+    phoneInfo = r; renderPhoneBox._sig = ''; renderPhoneBox();
+    toast(want ? '手机被控端接入已开启：按界面提示在手机 App 填写地址与配对码' : '手机被控端接入已关闭');
+  };
+  els.phoneRotateBtn.onclick = async () => {
+    const r = await postJson('/api/phone', { action: 'rotate' });
+    if (r.ok) { phoneInfo = r; renderPhoneBox._sig = ''; renderPhoneBox(); toast('配对码已更换（已配对手机不受影响）'); }
+    else toast(r.error || '操作失败', true);
+  };
+}
+
+// ---------- 触屏操作栏（手机 / 平板浏览器）----------
+let touchBtnMode = 'left';       // 下一次点按的按键：left | right
+let touchMods = { ctrl: false, alt: false };
+function touchModCodes() {
+  const out = [];
+  if (touchMods.ctrl) out.push({ code: 'ControlLeft', key: 'Control' });
+  if (touchMods.alt) out.push({ code: 'AltLeft', key: 'Alt' });
+  return out;
+}
+function clearTouchMods() {
+  touchMods.ctrl = false; touchMods.alt = false;
+  if (els.touchBar) els.touchBar.querySelectorAll('button[data-tk="ctrl"],button[data-tk="alt"]').forEach(b => b.classList.remove('active'));
+}
+function resetTouchBar() {
+  touchBtnMode = 'left';
+  if (els.tkRight) els.tkRight.classList.remove('active');
+  clearTouchMods();
+}
+function sendTapButton(button) {
+  const mods = touchModCodes();
+  for (const m of mods) sendInput({ action: 'keyDown', code: m.code, key: m.key, text: '' });
+  sendInput({ action: 'down', button });
+  setTimeout(() => {
+    sendInput({ action: 'up', button });
+    for (const m of mods) sendInput({ action: 'keyUp', code: m.code, key: m.key });
+  }, 40);
+  clearTouchMods();
+}
+function sendKeyTap(code, key) {
+  if (!isControllable()) return;
+  const mods = touchModCodes();
+  for (const m of mods) sendInput({ action: 'keyDown', code: m.code, key: m.key, text: '' });
+  sendInput({ action: 'keyDown', code, key, text: '' });
+  setTimeout(() => {
+    sendInput({ action: 'keyUp', code, key });
+    for (const m of mods) sendInput({ action: 'keyUp', code: m.code, key: m.key });
+  }, 40);
+  clearTouchMods();
+}
+if (els.touchBar) {
+  els.touchBar.addEventListener('click', ev => {
+    const btn = ev.target.closest('button[data-tk]');
+    if (!btn) return;
+    const tk = btn.dataset.tk;
+    if (tk === 'leave') { resetTouchBar(); exitSession(); return; }
+    if (tk === 'keyboard') { focusIme(); toast('已唤起输入法，可直接打字（回车 / 退格 / Esc 用上方按钮）'); return; }
+    if (tk === 'max') { toggleMaximized(); return; }
+    if (tk === 'right') {
+      touchBtnMode = touchBtnMode === 'right' ? 'left' : 'right';
+      els.tkRight.classList.toggle('active', touchBtnMode === 'right');
+      toast(touchBtnMode === 'right' ? '右键模式：下一次点按为鼠标右键' : '已切回左键');
+      return;
+    }
+    if (tk === 'ctrl') { touchMods.ctrl = !touchMods.ctrl; btn.classList.toggle('active', touchMods.ctrl); return; }
+    if (tk === 'alt') { touchMods.alt = !touchMods.alt; btn.classList.toggle('active', touchMods.alt); return; }
+    if (!isControllable()) return toast('尚未取得控制权', true);
+    if (tk === 'esc') return sendKeyTap('Escape', 'Escape');
+    if (tk === 'tab') return sendKeyTap('Tab', 'Tab');
+    if (tk === 'enter') return sendKeyTap('Enter', 'Enter');
+    if (tk === 'backspace') return sendKeyTap('Backspace', 'Backspace');
+    if (tk === 'wheelup') return sendInput({ action: 'wheel', deltaY: -240, deltaX: 0 });
+    if (tk === 'wheeldown') return sendInput({ action: 'wheel', deltaY: 240, deltaX: 0 });
+  });
+}
+
 async function syncAudit(force = false) {
   const now = Date.now();
   if (!force && now - lastAuditFetch < 2500) return;
@@ -1491,7 +1680,7 @@ function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp
 setInterval(() => { if (session) renderSelf(); }, 1000);
 setInterval(() => {
   if (isFilesOpen()) renderFileDevices();
-  if (!els.settingsPanel.classList.contains('hidden')) syncAudit();
+  if (!els.settingsPanel.classList.contains('hidden')) { syncAudit(); if (!client.mobile) { refreshMobileInfo(); refreshPhoneInfo(); } }
   if (session && session.status === 'connected' && controller.rtt) updateStatsText(session.stats, controller.rtt);
 }, 2000);
 connectBackend();
