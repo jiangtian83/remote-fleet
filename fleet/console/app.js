@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v38'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v39'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),

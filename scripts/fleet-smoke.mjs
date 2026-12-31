@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import net from 'node:net';
 import { spawn, execFileSync } from 'node:child_process';
 import { WebSocket } from 'ws';
 import { loadIdentity } from '../fleet/identity.js';
@@ -457,6 +458,20 @@ try {
     cA.close();
     killInst('A');
     await sleep(300);
+    // 复现「切网后旧手工直连地址失效，但设备仍通过中继在线」：
+    // 代理先放行 2 次 TLS 透传，让 A2 缓存到 B 的真实 deviceId，随后模拟直连不可达。
+    const PROXY_PORT = BASE + 40;
+    let proxyAllow = 2;
+    const proxy = net.createServer(client => {
+      if (proxyAllow <= 0) { client.destroy(); return; }
+      proxyAllow--;
+      const up = net.connect(B.port, '127.0.0.1', () => { client.pipe(up); up.pipe(client); });
+      up.on('error', () => client.destroy());
+      client.on('error', () => up.destroy());
+    });
+    await new Promise(r => proxy.listen(PROXY_PORT, '127.0.0.1', r));
+    fs.mkdirSync(path.join(ROOT, 'A2'), { recursive: true });
+    fs.writeFileSync(path.join(ROOT, 'A2', 'config.json'), JSON.stringify({ manualPeers: [{ host: '127.0.0.1', port: PROXY_PORT }] }, null, 2));
     const A2 = spawnNode('A2', BASE, { RF_FORCE_RELAY: '1' });
     const selfA2 = await waitReady(A2);
     await postJson(C, '/api/settings', { relay: true });
@@ -474,6 +489,20 @@ try {
     const peersA2 = await apiPeers(A2);
     ok('中继同步跨网设备目录（A2 不靠直连也能看到 B 及中继路径）', peersA2.some(p => p.id === selfB.deviceId && p.paths?.relay && p.hub === selfC.deviceId), `B.hub=${peersA2.find(p => p.id === selfB.deviceId)?.hub?.slice(0, 8)}`);
     ok('中继节点自身可作控制端看到全部节点', (await apiPeers(C)).length >= 2);
+    await waitFor(async () => {
+      const pb = (await apiPeers(A2)).find(p => p.id === selfB.deviceId);
+      return pb && pb.paths?.manual && pb.online;
+    }, 12000, 300, 'manual probe cached B deviceId');
+    await waitFor(async () => {
+      const pb = (await apiPeers(A2)).find(p => p.id === selfB.deviceId);
+      return pb && !pb.paths?.manual;
+    }, 32000, 500, 'manual peer went offline after grace');
+    const pbAfter = (await apiPeers(A2)).find(p => p.id === selfB.deviceId);
+    ok('旧直连地址失效后仍以中继实时目录为准（在线 / 系统 / 版本不回退）',
+      !!pbAfter && pbAfter.online === true && pbAfter.os === selfB.os && pbAfter.version === selfB.version
+      && pbAfter.compatible !== false && pbAfter.paths?.relay === true,
+      `online=${pbAfter?.online} os=${pbAfter?.os} version=${pbAfter?.version} relay=${pbAfter?.paths?.relay}`);
+    proxy.close();
     const cA2 = await openConsole(A2);
     let mr = await connectVia(cA2, selfB.deviceId, { code: selfB.code }, 15000);
     ok('无直连路径时自动走中继建立控制', mr.status === 'connected' && mr.path === 'relay', `path=${mr.path}`);

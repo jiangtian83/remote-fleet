@@ -34,7 +34,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v38';
+const VERSION = 'peer-v39';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -2685,9 +2685,14 @@ function peerList() {
     if (!cur.sources.includes(source)) next.sources = [...cur.sources, source];
     map.set(id, next);
   };
-  for (const e of remoteDir.values()) {
-    if (now - (e._seen || 0) > REMOTE_DIR_TTL_MS) continue;
-    upsert(e.id, { ...e, online: true, _seen: undefined }, normalizeAddrs(e.addrs), 'relay-dir');
+  // 实时性优先级：手工直连探测 < 局域网实时广播 < 中继实时目录。
+  // 切网后旧直连地址会探测失败（online:false），若让它后写覆盖中继目录，就会把仍在线的设备误判成离线/旧系统。
+  for (const m of manualPeers.values()) {
+    upsert(m.id, {
+      name: m.name, os: m.os, arch: m.arch, screen: m.screen, monitors: m.monitors || 0, state: m.state,
+      version: m.version, proto: m.proto || 0, relay: m.relay, relayPort: m.relayPort, hub: m.hub || undefined, latency: m.latency || 0,
+      role: m.role || undefined, online: !!m.online, lastSeen: m.online ? (m.lastSeen || now) : 0
+    }, m.addrs || [{ host: m.host, port: m.port, src: 'manual' }], 'manual');
   }
   for (const p of lanPeers.values()) {
     if (now - p.lastSeen > LAN_TTL_MS) continue;
@@ -2696,21 +2701,19 @@ function peerList() {
       version: p.version, proto: p.proto || 0, relay: p.relay, relayPort: p.relayPort, latency: p.latency || 0, online: true
     }, [{ host: p.host, port: p.port, src: 'lan' }], 'lan');
   }
-  for (const m of manualPeers.values()) {
-    upsert(m.id, {
-      name: m.name, os: m.os, arch: m.arch, screen: m.screen, monitors: m.monitors || 0, state: m.state,
-      version: m.version, proto: m.proto || 0, relay: m.relay, relayPort: m.relayPort, hub: m.hub || undefined, latency: m.latency || 0,
-      role: m.role || undefined, online: !!m.online, lastSeen: m.online ? (m.lastSeen || now) : 0
-    }, m.addrs || [{ host: m.host, port: m.port, src: 'manual' }], 'manual');
+  for (const e of remoteDir.values()) {
+    if (now - (e._seen || 0) > REMOTE_DIR_TTL_MS) continue;
+    upsert(e.id, { ...e, online: true, _seen: undefined }, normalizeAddrs(e.addrs), 'relay-dir');
   }
   map.delete(cfg.deviceId);
+  const manualOnline = new Set([...manualPeers.values()].filter(m => m.online).map(m => m.id));
   const out = [];
   for (const e of map.values()) {
     // 独立中继节点只是转发基础设施，不是可被控制的电脑：不进入设备列表，也不参与版本比较
     if (isRelayHubInfo(e)) continue;
     const paths = {
       lan: e.sources.includes('lan'),
-      manual: e.sources.includes('manual'),
+      manual: e.sources.includes('manual') && manualOnline.has(e.id),
       relay: e.sources.includes('relay-dir') || !!(e.hub && relayNodeAddrs(e.hub).length)
     };
     out.push({
