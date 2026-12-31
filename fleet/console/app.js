@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v30'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v31'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -932,9 +932,9 @@ els.stage.addEventListener('touchstart', ev => {
     const panning = viewZoom.s > 1.02;
     touchState = { mode: panning ? 'pan' : 'single', startX: t.clientX, startY: t.clientY, startT: Date.now(), moved: false, lastMove: 0, twoY: 0, lastX: t.clientX, lastY: t.clientY };
     if (!panning) {
+      // 不在 touchstart 立刻 focusIme：三指滑屏时第一根手指落下就会弹起输入法、打乱手势；点按抬手时再唤起输入法
       const p = toViewCoords(t.clientX, t.clientY);
       if (p) sendInput({ action: 'move', ...p });
-      focusIme();
     }
   } else if (ev.touches.length === 2) {
     const t0 = ev.touches[0], t1 = ev.touches[1];
