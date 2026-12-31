@@ -34,7 +34,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v28';
+const VERSION = 'peer-v29';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -2493,7 +2493,8 @@ function ctlSnapshot() {
   return {
     state: ctl.state, claimed: ctl.claimed, viewOnly: ctl.viewOnly, lockMax: ctl.lockMax, display: ctl.display,
     clipSync: ctl.clipSync, clipAuto: ctl.clipAuto, path: ctl.path, rtt: ctl.rtt, queuePos: ctl.queuePos, frames: ctl.frames,
-    peer: ctl.peer ? { id: ctl.peer.id, name: ctl.peer.name, os: ctl.peer.os, screen: ctl.peer.screen } : null
+    stats: ctl.stats, monitors: ctl.monitors || [], idleTimeoutMs: ctl.idleTimeoutMs, startedAt: ctl.startedAt,
+    peer: ctl.peer ? { id: ctl.peer.id, name: ctl.peer.name, os: ctl.peer.os, screen: ctl.peer.screen, kind: ctl.peer.kind || '' } : null
   };
 }
 function emitSession(extra = {}) {
@@ -2523,7 +2524,13 @@ function ctlSend(obj) { if (ctl.link && !ctl.link.closed) ctl.link.send(obj); }
 
 async function controllerConnect(peerId, opts = {}) {
   if (state.mode === 'controlled') return toastConsole('本机正被远程控制，无法反向控制他人', true);
-  if (ctl.state !== 'idle') return toastConsole('本机已在控制中，请先退出当前会话', true);
+  if (ctl.state !== 'idle') {
+    // 本机已经在控制中（电脑端或之前的手机页面发起的会话还在）：把当前会话快照发给请求页让它直接进入，
+    // 而不是把新打开的手机 / 标签页当成另一台设备去排队或报错。
+    emitSession({ status: ctl.state });
+    if (ctl.peer && ctl.peer.id === peerId) return toastConsole('已进入正在进行的控制会话');
+    return toastConsole(`本机正在控制「${ctl.peer?.name || '其他设备'}」，已进入该会话；先退出当前会话才能切换目标`);
+  }
   const peer = peerList().find(p => p.id === peerId);
   if (!peer) return toastConsole('设备不存在或已离线', true);
   if (!peer.online) return toastConsole('目标设备当前离线', true);

@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v28'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v29'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -161,6 +161,12 @@ function handleServerMessage(m) {
       if (m.client) applyClientKind(!!m.client.mobile);
       renderSelf(); renderSettings(); renderUpdate(); renderPeers();
       if (!client.mobile) { refreshMobileInfo(); refreshPhoneInfo(); }
+      // 本机（这台主控电脑）可能已有进行中的控制会话（电脑端或上一次手机页面发起的）：
+      // 重新扫码 / 重新打开控制台就直接进入那个会话，而不是停在设备列表把手机当成另一台设备
+      if (restoreSessionFromController()) {
+        const nm = session?.peer?.name || '';
+        toast(nm ? `已进入正在进行的控制会话：${nm}` : '已进入正在进行的控制会话');
+      }
       break;
     case 'state':
       self = m.self; settings = m.settings || settings; peers = m.peers || []; controller = m.controller || controller;
@@ -464,7 +470,15 @@ function requestControl(peer) {
   if (peer.compatible === false) return toast('对方还在跑旧版（peer-v1），请先用新包升级后再连接', true);
   if (!self) return toast('本机状态未就绪，请稍候', true);
   if (self.state === 'controlled') return toast('本机正被远程控制中，不能反向控制他人', true);
-  if (controller.state !== 'idle') return toast('本机正在控制其他设备，请先退出当前会话', true);
+  if (controller.state !== 'idle') {
+    // 本机已经在控制中（电脑端 / 之前的手机页面发起的会话还在，或本机正控制的就是这台）：
+    // 直接进入正在进行的会话，不要把手机当成另一台设备去排队 / 报「本机已在控制中」
+    if (restoreSessionFromController({ gesture: true })) {
+      const cur = controller.peer?.name || peer.name || '';
+      toast(cur ? `本机正在控制「${cur}」，已直接进入该会话` : '已进入正在进行的控制会话');
+    }
+    return;
+  }
   pendingPeer = peer;
   // 手机被控端接入时已用配对码校验过，无需再输入 6 位连接码
   if (peer.kind === 'phone' || trusted.includes(peer.id)) startConnect(peer, {});
@@ -606,6 +620,30 @@ function renderSession(m) {
   }
   if (st === 'connected' && !wasActive && session.recovered) toast('已重新连接并恢复画面');
   applyForceLandscape();
+}
+// 手机重新扫码 / 控制台页面新打开时，如果这台电脑已经有进行中的控制会话（后端 ctl 仍在 connected/queued/connecting），
+// 直接把界面接回这个会话：手机端会立刻进入（触屏 + 竖屏时自动强制横屏铺满），不再把它当成另一台设备重新连。
+function restoreSessionFromController(opts = {}) {
+  if (session || tabRetired) return false;
+  const c = controller || {};
+  if (!c.state || c.state === 'idle' || !c.peer || !c.peer.id) return false;
+  const known = peers.find(p => p.id === c.peer.id) || {};
+  const peer = { ...c.peer, ...known, id: c.peer.id, name: known.name || c.peer.name || '设备', os: known.os || c.peer.os || '', screen: known.screen || c.peer.screen || null };
+  const snap = {
+    peer,
+    status: c.state, claimed: !!c.claimed, viewOnly: !!c.viewOnly, lockMax: !!c.lockMax, display: c.display || 0,
+    clipSync: c.clipSync !== false, clipAuto: c.clipAuto !== false, path: c.path || '', rtt: c.rtt || 0,
+    stats: c.stats || null, queuePos: c.queuePos || 0, monitors: c.monitors || [], idleTimeoutMs: c.idleTimeoutMs
+  };
+  if (isFilesOpen()) showFilesView(false);
+  showSessionLocal(peer, snap.status);
+  if (!session) return false;
+  session._clipHint = true; // 静默接回，不重复弹剪贴板提示
+  renderSession(snap);
+  if (snap.status === 'connected') els.hint.classList.add('hidden');
+  if (opts.gesture) enterMobileTheater(true);
+  else if (isTouchClient()) setTimeout(() => { if (session) applyForceLandscape(); }, 60);
+  return true;
 }
 function updateStatsText(st, rtt) {
   if (!st) return;

@@ -191,6 +191,21 @@ try {
   let m = await connectVia(cA, selfB.deviceId, { code: tempCode });
   ok('用临时码首次配对并接管成功', m.status === 'connected' && m.claimed === true);
   ok('直连路径标记为 lan', m.path === 'lan', m.path);
+  // peer-v29：本机已有进行中的控制会话时，手机重新扫码 / 新开控制台页面直接接回会话，不再当成另一台设备
+  {
+    const cA2 = await openConsole(A);
+    const init2 = await cA2.waitAfter(0, x => x.type === 'init', 5000, 'init snapshot');
+    ok('新开的控制台 init 带进行中的会话快照（可直接接回）',
+      init2.controller?.state === 'connected' && init2.controller?.peer?.id === selfB.deviceId && Array.isArray(init2.controller?.monitors) && init2.controller?.stats !== undefined,
+      `state=${init2.controller?.state} peer=${init2.controller?.peer?.name}`);
+    const cur2 = cA2.cursor();
+    cA2.cmd('connect', { peerId: selfB.deviceId });
+    const joined = await cA2.waitAfter(cur2, x => x.type === 'session' && x.peer?.id === selfB.deviceId && x.status === 'connected', 5000, 'join ongoing').catch(() => null);
+    ok('本机已有会话时再点同一目标：直接回到进行中的会话（不报本机已在控制中）', !!joined, joined ? `status=${joined.status} claimed=${joined.claimed}` : 'no snapshot');
+    const toastMsg = await cA2.waitAfter(cur2, x => x.type === 'toast' && /已进入正在进行的控制会话/.test(x.message || ''), 5000, 'join toast').catch(() => null);
+    ok('提示为「已进入正在进行的控制会话」（非错误）', !!toastMsg && toastMsg.err !== true, toastMsg ? toastMsg.message : 'no toast');
+    cA2.close();
+  }
   const frames1 = [];
   {
     const cur = cA.cursor();
