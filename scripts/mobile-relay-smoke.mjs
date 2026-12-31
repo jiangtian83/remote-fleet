@@ -1,6 +1,7 @@
-// 经中继的手机接入冒烟测试（peer-v25）：
-// 手机浏览器（控制端）与 Android App（被控端）不直连电脑，而是访问中继的「手机网关」端口
-// （默认 = 中继端口 + 10），由中继把 HTTP / WebSocket 请求隧道给已接入中继的电脑处理。
+// 经中继的手机接入冒烟测试（peer-v25 起；peer-v26 起手机网关默认与中继共用同一端口）：
+// 手机浏览器（控制端）与 Android App（被控端）不直连电脑，而是访问中继的「手机网关」
+// （默认与中继同端口，按首字节分流 TLS/明文；也可用 RF_RELAY_MOBILE_PORT 单独指定端口），
+// 由中继把 HTTP / WebSocket 请求隧道给已接入中继的电脑处理。
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -11,7 +12,7 @@ fs.rmSync(ROOT, { recursive: true, force: true });
 fs.mkdirSync(ROOT, { recursive: true });
 const VERBOSE = !!process.env.SMOKE_VERBOSE;
 const RELAY_PORT = 18960;
-const RELAY_MOBILE_PORT = RELAY_PORT + 10;
+const RELAY_MOBILE_PORT = RELAY_PORT; // 默认同端口复用
 const BASE = 18900;
 const DISC = 18990;
 const procs = new Map();
@@ -51,7 +52,7 @@ async function startRelay() {
   child.stderr.on('data', d => process.stderr.write('[relay!] ' + d));
   procs.set('relay', { child });
   await waitFor(() => relayLog.includes('监听') && relayLog.includes('手机接入网关'), 9000, 100, 'relay listen');
-  ok('中继网关默认监听中继端口+10', relayLog.includes(`:${RELAY_MOBILE_PORT}`), `port=${RELAY_MOBILE_PORT}`);
+  ok('手机网关默认与中继共用同一端口', relayLog.includes('共用同一端口') && relayLog.includes(`:${RELAY_PORT}`), `port=${RELAY_MOBILE_PORT}`);
 }
 
 function spawnNode(name, port, extraEnv = {}) {
@@ -327,6 +328,25 @@ try {
   }, 9000, 200, 'A offline').catch(() => null);
   ok('电脑断开中继后网关返回 503 提示电脑离线', !!aGone);
   const _ = await aGone?.text();
+
+  // 可选独立端口模式：RF_RELAY_MOBILE_PORT 指定时仍单独监听一个明文端口
+  {
+    const p2 = RELAY_PORT + 20, m2 = p2 + 1;
+    let log2 = '';
+    const r2 = spawn(process.execPath, ['relay/server.mjs'], {
+      cwd: process.cwd(),
+      env: { ...process.env, RF_RELAY_PORT: String(p2), RF_RELAY_MOBILE_PORT: String(m2), RF_RELAY_HOST: '127.0.0.1', RF_RELAY_CONFIG: path.join(ROOT, 'relay-config2.json'), RF_RELAY_NAME: 'Test-Relay2' },
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+    r2.stdout.on('data', d => { log2 += String(d); });
+    procs.set('relay2', { child: r2 });
+    const up2 = await waitFor(() => log2.includes(`:${m2}`) && log2.includes('手机接入网关'), 9000, 100, 'relay2 listen').then(() => true).catch(() => false);
+    const hz2 = up2 ? await fetch(`http://127.0.0.1:${m2}/healthz`).then(r => r.text()).catch(() => '') : '';
+    ok('RF_RELAY_MOBILE_PORT 指定时仍可单独监听网关端口', up2 && hz2.includes('rf-relay-mobile'), `port=${m2}`);
+    const hzMain = up2 ? await fetch(`http://127.0.0.1:${p2}/healthz`).then(r => r.text()).catch(() => '') : '';
+    ok('独立端口模式下中继主端口不再处理明文 HTTP', !hzMain.includes('rf-relay-mobile'));
+    killProc('relay2');
+  }
 
   console.log(`结果: ${pass} 通过 / ${fail} 失败`);
   if (fail) console.log('失败项: ' + failures.join(' | '));

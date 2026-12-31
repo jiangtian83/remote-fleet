@@ -3,6 +3,7 @@
 // 用法：node relay/server.mjs   （RF_RELAY_PORT=17600 RF_RELAY_CONFIG=... RF_RELAY_NAME=...）
 import https from 'node:https';
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -12,9 +13,13 @@ import { loadIdentity, idFromCert } from '../fleet/identity.js';
 
 const PORT = Number(process.env.RF_RELAY_PORT || 17600);
 const HOST = process.env.RF_RELAY_HOST || '0.0.0.0';
-// 手机接入网关：浏览器 / Android App 通过这个明文 HTTP/WS 端口访问某台已接入本中继的电脑，
+// 手机接入网关：浏览器 / Android App 用明文 HTTP/WS 访问某台已接入本中继的电脑，
 // 中继把请求经现有中继连接隧道给电脑处理（鉴权仍由电脑端访问码 / 配对码完成）。
-const MOBILE_PORT = Number(process.env.RF_RELAY_MOBILE_PORT || (PORT === 17600 ? 17610 : PORT + 10));
+// 默认与中继共用 PORT（按首字节分流：TLS ClientHello → mTLS 中继；其余明文 → 手机网关），
+// 这样防火墙 / 云安全组只需放行一个端口；也可用 RF_RELAY_MOBILE_PORT 指定单独端口。
+const MOBILE_PORT_ENV = Number(process.env.RF_RELAY_MOBILE_PORT || 0);
+const MOBILE_PORT = MOBILE_PORT_ENV >= 1 && MOBILE_PORT_ENV <= 65535 ? MOBILE_PORT_ENV : PORT;
+const MOBILE_SAME_PORT = MOBILE_PORT === PORT;
 const MOBILE_HOST = process.env.RF_RELAY_MOBILE_HOST || HOST;
 const TUNNEL_HTTP_TIMEOUT = 60000;
 const TUNNEL_HTTP_MAX = 8 * 1024 * 1024;
@@ -385,7 +390,29 @@ mobileServer.on('upgrade', (req, socket, head) => {
 });
 mobileServer.on('error', err => { log(`手机网关端口 ${MOBILE_PORT} 启动失败：${err.message}（不影响中继转发）`); });
 
-server.listen(PORT, HOST, () => {
-  log(`hubId=${identity.deviceId} 监听 ${HOST}:${PORT} 名称=${NAME}`);
-  mobileServer.listen(MOBILE_PORT, MOBILE_HOST, () => log(`手机接入网关 ${MOBILE_HOST}:${MOBILE_PORT}（明文 HTTP，供手机浏览器 / Android App 经中继访问）`));
-});
+if (MOBILE_SAME_PORT) {
+  // 同端口复用：TLS 连接（电脑 mTLS 中继）首字节为 0x16(Handshake)，其余明文 HTTP/WS 交给手机网关。
+  const front = net.createServer(socket => {
+    socket.on('error', () => {});
+    socket.once('readable', () => {
+      let buf = null;
+      try { buf = socket.read(1); } catch {}
+      if (!buf) { try { socket.destroy(); } catch {} return; }
+      socket.unshift(buf);
+      try {
+        (buf[0] === 0x16 ? server : mobileServer).emit('connection', socket);
+      } catch { try { socket.destroy(); } catch {} return; }
+      socket.resume();
+    });
+  });
+  front.on('error', err => { log(`中继端口 ${PORT} 启动失败：${err.message}`); process.exitCode = 1; });
+  front.listen(PORT, HOST, () => {
+    log(`hubId=${identity.deviceId} 监听 ${HOST}:${PORT} 名称=${NAME}（mTLS 中继 + 明文手机网关共用同一端口）`);
+    log(`手机接入网关 ${HOST}:${PORT}（与中继共用端口；明文 HTTP，供手机浏览器 / Android App 经中继访问）`);
+  });
+} else {
+  server.listen(PORT, HOST, () => {
+    log(`hubId=${identity.deviceId} 监听 ${HOST}:${PORT} 名称=${NAME}`);
+    mobileServer.listen(MOBILE_PORT, MOBILE_HOST, () => log(`手机接入网关 ${MOBILE_HOST}:${MOBILE_PORT}（明文 HTTP，供手机浏览器 / Android App 经中继访问）`));
+  });
+}
