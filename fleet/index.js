@@ -34,7 +34,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v29';
+const VERSION = 'peer-v30';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -226,6 +226,7 @@ async function listMonitors() {
     state.monitors = all.map((m, i) => ({
       index: i, id: Number(safe(() => m.id(), i)),
       name: String(safe(() => m.name(), `显示器 ${i + 1}`)),
+      x: Number(safe(() => m.x(), 0)), y: Number(safe(() => m.y(), 0)),
       width: Number(safe(() => m.width(), 0)), height: Number(safe(() => m.height(), 0)),
       primary: !!safe(() => m.isPrimary(), i === 0),
       builtin: !!safe(() => m.isBuiltin(), false),
@@ -517,6 +518,30 @@ pointerReady.then(p => {
   if (p) log('鼠标移动后端: CGWarp 原生助手');
   else if (process.platform === 'darwin') log('鼠标移动后端: nut-js（若鼠标无法移动，请执行 xcode-select --install 后重启）');
 });
+// ---------- macOS 专属：调起 Dock / 左右切换桌面空间（peer-v30） ----------
+let lastAutoDockAt = 0;
+function wakeMacActionFrames() {
+  // Dock 弹出 / 空间切换有 200ms 左右的动画：补抓几帧，控制端不用等下一个帧周期就能看到结果
+  wakeCapture();
+  setTimeout(wakeCapture, 280);
+  setTimeout(wakeCapture, 760);
+}
+async function macShowDock(index, x) {
+  if (process.platform !== 'darwin') return false;
+  const helper = await pointerReady;
+  if (!helper || !helper.alive || typeof helper.dock !== 'function') return false;
+  const ok = await helper.dock(index | 0, x === undefined ? null : x);
+  if (ok) wakeMacActionFrames();
+  return ok;
+}
+async function macSwitchSpace(dir) {
+  if (process.platform !== 'darwin') return false;
+  const helper = await pointerReady;
+  if (!helper || !helper.alive || typeof helper.space !== 'function') return false;
+  const ok = await helper.space(dir === 'left' ? 'left' : 'right');
+  if (ok) wakeMacActionFrames();
+  return ok;
+}
 if (mouse) try { mouse.config.autoDelayMs = 0; } catch {}
 if (keyboard) try { keyboard.config.autoDelayMs = 0; } catch {}
 
@@ -735,19 +760,33 @@ async function typeText(text) {
 }
 async function applyInput(ev) {
   if (!ev) return;
+  // Mac 专属动作（dock / space）只用到原生指针助手，先于 nut-js 键鼠检查处理
+  if (ev.action === 'dock') { await macShowDock(render.display | 0); return; }
+  if (ev.action === 'space') { await macSwitchSpace(ev.dir); return; }
   if (!native.inputOk) throw nativeError('键鼠注入');
   const scaleX = state.sourceSize.width && ev.viewWidth ? state.sourceSize.width / ev.viewWidth : 1;
   const scaleY = state.sourceSize.height && ev.viewHeight ? state.sourceSize.height / ev.viewHeight : 1;
   switch (ev.action) {
     case 'move': {
+      // 多显示器：当前采集显示器在全局桌面里的偏移（单屏为 0）
+      const disp = state.monitors[render.display | 0];
+      const offX = Number(disp?.x) || 0, offY = Number(disp?.y) || 0;
       const maxX = Math.max(0, (state.sourceSize.width || 1) - 1);
       const maxY = Math.max(0, (state.sourceSize.height || 1) - 1);
       const tx = Math.min(maxX, Math.max(0, Math.round(ev.x * scaleX)));
-      const ty = Math.min(maxY, Math.max(0, Math.round(ev.y * scaleY)));
+      let ty = Math.min(maxY, Math.max(0, Math.round(ev.y * scaleY)));
+      // 「移到画面最底行」按比例换算后常落在 maxY-1（缩放 / 取整误差），这里贴齐到真正的屏幕最底边
+      const atBottom = ev.viewHeight > 0 ? ev.y >= ev.viewHeight - 1 : ty >= maxY;
+      if (atBottom) ty = maxY;
+      // 鼠标被移到 Mac 屏幕最底边时自动补一次触边（和真 Mac 一样，指针碰到屏幕底边就把自动隐藏的 Dock 唤出来）
+      if (process.platform === 'darwin' && atBottom && !heldButtons.size && nowMs() - lastAutoDockAt > 1500) {
+        lastAutoDockAt = nowMs();
+        await macShowDock(render.display | 0, tx);
+      }
       let done = false;
       const helper = await pointerReady;
-      if (helper && helper.alive) done = await helper.move(tx, ty);
-      if (!done) await mouse.setPosition(new Point(tx, ty));
+      if (helper && helper.alive) done = await helper.move(tx + offX, ty + offY);
+      if (!done) await mouse.setPosition(new Point(tx + offX, ty + offY));
       break;
     }
     case 'down': { const b = ev.button || 'left'; heldButtons.add(b); await mouse.pressButton(buttonOf(b)); break; }

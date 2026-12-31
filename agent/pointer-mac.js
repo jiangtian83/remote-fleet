@@ -9,10 +9,10 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.join(__dirname, 'native', 'pointer-mac.c');
-// 文件名带版本后缀：助手源码升级后会自动重新编译，不会复用旧二进制
+// 文件名带版本后缀：助手源码升级后会自动重新编译，不会复用旧二进制（v3：Dock 调起 / 空间切换）
 const BIN_CANDIDATES = [
-  path.join(__dirname, 'native', 'rf-pointer2'),
-  path.join(os.tmpdir(), `rf-pointer2-${process.arch}`)
+  path.join(__dirname, 'native', 'rf-pointer3'),
+  path.join(os.tmpdir(), `rf-pointer3-${process.arch}`)
 ];
 
 function isExecutable(p) {
@@ -21,7 +21,7 @@ function isExecutable(p) {
 
 function compile(src, out) {
   return new Promise((resolve, reject) => {
-    execFile('cc', ['-O2', '-o', out, src, '-framework', 'ApplicationServices'], { timeout: 30000 }, (err, _stdout, stderr) => {
+    execFile('cc', ['-O2', '-o', out, src, '-framework', 'ApplicationServices', '-framework', 'CoreFoundation'], { timeout: 30000 }, (err, _stdout, stderr) => {
       if (err) {
         const detail = String(stderr || err.message || '').trim().split('\n')[0];
         reject(new Error(detail || 'compile failed'));
@@ -90,6 +90,13 @@ function spawnHelper(bin) {
     get alive() { return !dead && child.exitCode === null; },
     ping: () => request('P', 800).then(line => line !== null),
     move: (x, y) => request(`M ${x} ${y}`, 400).then(line => line === 'ok'),
+    // 调起 Dock：index=第几块显示器，x=显示器内的 x 坐标（不传则居中）
+    dock: (index = 0, x = null) => request(
+      (x === null || x === undefined) ? `D ${Number(index) || 0}` : `D ${Number(index) || 0} ${Math.round(Number(x))}`,
+      1400
+    ).then(line => line === 'ok'),
+    // 左右切换桌面空间 / 全屏应用（同 Mac 触控板左右滑）
+    space: (dir) => request(`S ${dir === 'left' ? 'left' : 'right'}`, 1000).then(line => line === 'ok'),
     type: (text) => request(`T ${Buffer.from(String(text), 'utf8').toString('base64')}`, 3000).then(line => line === 'ok'),
     close() {
       try { child.stdin.write('Q\n'); } catch {}

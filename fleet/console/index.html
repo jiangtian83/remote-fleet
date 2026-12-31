@@ -90,6 +90,11 @@
         </div>
         <div class="session-sub">
           <label>显示器：<select id="displaySel"></select></label>
+          <span id="macCtl" class="mac-ctl hidden">
+            <button id="dockBtn" class="mini" title="调出被控 Mac 的 Dock（Dock 自动隐藏时会把光标移到屏幕 Dock 那一侧边缘）">显示 Dock</button>
+            <button id="displayPrevBtn" class="mini" title="向左滑屏：多显示器切到上一块屏；单屏切到左边的桌面 / 全屏应用（也可用触控板双指左右滑）">◀ 滑屏</button>
+            <button id="displayNextBtn" class="mini" title="向右滑屏：多显示器切到下一块屏；单屏切到右边的桌面 / 全屏应用（也可用触控板双指左右滑）">滑屏 ▶</button>
+          </span>
           <span class="sub-hint">拖拽文件到画面即可上传到被控端 received/（≤50MB）</span>
         </div>
         <div id="filesPanel" class="files-panel hidden"></div>
@@ -117,6 +122,9 @@
           <button data-tk="alt" title="粘滞 Alt：下一次点按/按键带上 Alt">Alt</button>
           <button data-tk="wheelup" title="向上滚动">▲</button>
           <button data-tk="wheeldown" title="向下滚动">▼</button>
+          <button id="tkDock" data-tk="dock" class="hidden" title="调出被控 Mac 的 Dock">Dock</button>
+          <button id="tkPrev" data-tk="prev" class="hidden" title="向左滑屏：上一块屏 / 左边的桌面（也可三指左右滑）">◀ 屏</button>
+          <button id="tkNext" data-tk="next" class="hidden" title="向右滑屏：下一块屏 / 右边的桌面（也可三指左右滑）">屏 ▶</button>
           <button id="tkZoom" data-tk="zoom" title="画面缩放（也可双指捏合 / 双击放大）">缩放 1×</button>
           <button id="tkKb" data-tk="keyboard" title="唤起输入法">键盘</button>
           <button id="tkViewOnly" data-tk="viewonly" title="仅查看：只显示画面，不向对方发送键鼠">仅查看</button>
@@ -283,6 +291,6 @@
 
   <input type="file" id="fileInput" class="hidden">
   <div id="toast" class="toast hidden"></div>
-  <script type="module" src="/app.js?v=peer-v29"></script>
+  <script type="module" src="/app.js?v=peer-v30"></script>
 </body>
 </html>

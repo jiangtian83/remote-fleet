@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v29'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v30'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -20,6 +20,7 @@ const els = {
   diagBtn: $('diagBtn'), diagPanel: $('diagPanel'), clipBtn: $('clipBtn'), clipSyncChk: $('clipSyncChk'),
   uploadBtn: $('uploadBtn'), filesBtn: $('filesBtn'), filesPanel: $('filesPanel'), fileInput: $('fileInput'),
   displaySel: $('displaySel'), maxBtn: $('maxBtn'), fsExit: $('fsExit'),
+  macCtl: $('macCtl'), dockBtn: $('dockBtn'), displayPrevBtn: $('displayPrevBtn'), displayNextBtn: $('displayNextBtn'),
   queueBox: $('queueBox'), queueText: $('queueText'), queueCancel: $('queueCancel'), reconnBox: $('reconnBox'),
   dropHint: $('dropHint'), uploadBar: $('uploadBar'), uploadFill: $('uploadFill'), uploadText: $('uploadText'),
   codeModal: $('codeModal'), codeTarget: $('codeTarget'), codeInput: $('codeInput'), codeCancel: $('codeCancel'), codeOk: $('codeOk'),
@@ -31,6 +32,7 @@ const els = {
   phoneToggleBtn: $('phoneToggleBtn'), phoneState: $('phoneState'), phoneBody: $('phoneBody'), phoneCode: $('phoneCode'),
   phoneRotateBtn: $('phoneRotateBtn'), phoneUrls: $('phoneUrls'), phoneList: $('phoneList'),
   clipChkLabel: $('clipChkLabel'), touchBar: $('touchBar'), tkRight: $('tkRight'), tkZoom: $('tkZoom'), tkMax: $('tkMax'), mobileNotice: $('mobileNotice'),
+  tkDock: $('tkDock'), tkPrev: $('tkPrev'), tkNext: $('tkNext'),
   codeModalTitle: $('codeModalTitle'), codeModalDesc: $('codeModalDesc'),
   filesView: $('filesView'), fileShareChk: $('fileShareChk'), filesRefresh: $('filesRefresh'),
   fileDevices: $('fileDevices'), myDiskList: $('myDiskList'),
@@ -588,6 +590,9 @@ function renderSession(m) {
   const phoneSess = p.kind === 'phone';
   for (const b of [els.clipBtn, els.clipChkLabel, els.uploadBtn, els.filesBtn]) if (b) b.classList.toggle('hidden', phoneSess);
   if (phoneSess) els.filesPanel.classList.add('hidden');
+  // Mac 专属：显示 Dock / 左右滑屏（按钮与触屏栏只在被控端是 macOS 时出现）
+  const macT = isMacTarget();
+  for (const el of [els.macCtl, els.tkDock, els.tkPrev, els.tkNext]) if (el) el.classList.toggle('hidden', !macT);
   if (els.touchBar) els.touchBar.classList.toggle('hidden', !document.body.classList.contains('has-touch'));
   const tkVO = els.touchBar && els.touchBar.querySelector('button[data-tk="viewonly"]');
   if (tkVO) tkVO.classList.toggle('active', !!session.viewOnly);
@@ -808,8 +813,25 @@ els.stage.addEventListener('mouseup', ev => {
 });
 els.stage.addEventListener('contextmenu', ev => ev.preventDefault());
 els.stage.addEventListener('dragstart', ev => ev.preventDefault());
+// 触控板双指左右滑（横向滚轮）：Mac 被控端上像 Mac 一样切换屏幕（多显示器切屏 / 单屏切桌面空间），
+// 不再当无效的水平滚动发给被控端；普通上下滚动照旧。
+let swipeAcc = 0, swipeLast = 0, swipeCoolUntil = 0;
 els.stage.addEventListener('wheel', ev => {
   ev.preventDefault();
+  if (isMacTarget() && isControllable() && Math.abs(ev.deltaX) > 0 && Math.abs(ev.deltaX) > Math.abs(ev.deltaY) * 1.2) {
+    const now = Date.now();
+    if (now < swipeCoolUntil) { swipeAcc = 0; swipeLast = now; return; }
+    if (now - swipeLast > 450) swipeAcc = 0;
+    swipeAcc += ev.deltaX;
+    swipeLast = now;
+    if (Math.abs(swipeAcc) >= 60) {
+      const dir = swipeAcc > 0 ? 'right' : 'left';
+      swipeAcc = 0;
+      swipeCoolUntil = now + 800;
+      switchScreenByGesture(dir);
+    }
+    return;
+  }
   sendInput({ action: 'wheel', deltaY: ev.deltaY, deltaX: ev.deltaX });
 }, { passive: false });
 
@@ -891,9 +913,20 @@ function updateZoomLabel() {
 let touchState = { mode: null, startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0, twoY: 0 };
 let lastTapAt = 0, lastTapX = 0, lastTapY = 0;
 function touchDist(a, b) { return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); }
+function touchAvg(list) {
+  let sx = 0, sy = 0;
+  for (const t of list) { sx += t.clientX; sy += t.clientY; }
+  return { x: sx / list.length, y: sy / list.length };
+}
 els.stage.addEventListener('touchstart', ev => {
   if (!isControllable()) return;
   ev.preventDefault();
+  if (ev.touches.length >= 3) {
+    // 三指左右滑：Mac 被控端上切换屏幕（多显示器）或桌面空间 / 全屏应用
+    const a = touchAvg(ev.touches);
+    touchState = { mode: isMacTarget() ? 'three' : null, startX: a.x, startY: a.y, startT: Date.now(), moved: false, lastMove: 0, twoY: 0, fired: false };
+    return;
+  }
   if (ev.touches.length === 1) {
     const t = ev.touches[0];
     const panning = viewZoom.s > 1.02;
@@ -921,6 +954,18 @@ els.stage.addEventListener('touchstart', ev => {
 els.stage.addEventListener('touchmove', ev => {
   if (!isControllable()) return;
   ev.preventDefault();
+  if (ev.touches.length >= 3) {
+    if (touchState.mode === 'three' && !touchState.fired && isMacTarget()) {
+      const a = touchAvg(ev.touches);
+      const dx = a.x - touchState.startX, dy = a.y - touchState.startY;
+      // 同 Mac 触控板手势：手指左滑 → 右边下一个，右滑 → 左边上一个
+      if (Math.abs(dx) >= 56 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        touchState.fired = true;
+        switchScreenByGesture(dx < 0 ? 'right' : 'left');
+      }
+    }
+    return;
+  }
   if (ev.touches.length === 1 && (touchState.mode === 'single' || touchState.mode === 'pan')) {
     const t = ev.touches[0];
     if (Math.hypot(t.clientX - touchState.startX, t.clientY - touchState.startY) > 8) touchState.moved = true;
@@ -1033,6 +1078,38 @@ window.addEventListener('blur', releasePressedKeys);
 // ---------- 全屏 / 手机横屏全屏 ----------
 let cssMax = false;
 function isTouchClient() { return document.body.classList.contains('has-touch'); }
+// ---------- Mac 被控端专属：显示 Dock / 左右滑屏（peer-v30） ----------
+function isMacTarget() { return String(session?.peer?.os || '').toLowerCase() === 'darwin'; }
+function sendMacDock() {
+  if (!isControllable()) return toast('尚未取得控制权', true);
+  if (!isMacTarget()) return;
+  sendInput({ action: 'dock' });
+  toast('已调出被控 Mac 的 Dock（鼠标停在屏幕边缘，直接点 Dock 图标即可）');
+}
+// 左右滑屏：Mac 接了多块显示器时切换查看 / 操作的那块屏；只有一块屏时切换 Mac 的桌面空间 / 全屏应用（等同三指左右滑）
+function switchScreenByGesture(dir) {
+  if (!isControllable() || !isMacTarget()) return;
+  dir = dir === 'left' ? 'left' : 'right';
+  const mons = (session.monitors || []).slice().sort((a, b) => (a.index || 0) - (b.index || 0));
+  if (mons.length > 1) {
+    const cur = Number(session.display) || 0;
+    let pos = mons.findIndex(mo => mo.index === cur);
+    if (pos < 0) pos = 0;
+    const next = mons[(pos + (dir === 'right' ? 1 : -1) + mons.length) % mons.length];
+    if (next && next.index !== cur) {
+      session.display = next.index;
+      if (session.peer) { frameSize.delete(session.peer.id); clearScreen(); }
+      sendCmd('subscribe', { display: next.index });
+      toast(`已切到屏幕 ${mons.indexOf(next) + 1}/${mons.length}（${next.width}×${next.height}）`);
+    }
+    return;
+  }
+  sendInput({ action: 'space', dir });
+  toast(dir === 'right' ? '已滑到右边的桌面 / 全屏应用' : '已滑到左边的桌面 / 全屏应用');
+}
+if (els.dockBtn) els.dockBtn.onclick = () => sendMacDock();
+if (els.displayPrevBtn) els.displayPrevBtn.onclick = () => switchScreenByGesture('left');
+if (els.displayNextBtn) els.displayNextBtn.onclick = () => switchScreenByGesture('right');
 function applyMaxState(on) {
   els.session.classList.toggle('maximized', on);
   els.maxBtn.textContent = on ? '还原' : '全屏';
@@ -1942,6 +2019,13 @@ if (els.touchBar) {
     }
     if (tk === 'keyboard') { focusIme(); toast('已唤起输入法，可直接打字（回车 / 退格 / Esc 用上方按钮）'); return; }
     if (tk === 'max') { toggleMaximized(); return; }
+    if (tk === 'dock') {
+      if (!isMacTarget()) return;
+      if (!isControllable()) return toast('尚未取得控制权', true);
+      sendMacDock();
+      return;
+    }
+    if (tk === 'prev' || tk === 'next') { switchScreenByGesture(tk === 'next' ? 'right' : 'left'); return; }
     if (tk === 'viewonly') {
       if (!session) return;
       const next = !session.viewOnly;

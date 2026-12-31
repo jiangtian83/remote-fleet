@@ -224,6 +224,12 @@ try {
     cA.cmd('input', { event: { action: 'type', text: 'ok' } });
     const st = await cA.waitAfter(cur, x => x.type === 'state' && x.controller?.rtt > 0, 7000, 'input rtt');
     ok('键鼠/文本注入有回执，RTT 可测', st.controller.rtt > 0, `rtt=${st.controller.rtt}ms`);
+    // peer-v30：Mac 专属动作在非 macOS 被控端上应被安静忽略（不报错、不断连）
+    const curMac = cA.cursor();
+    cA.cmd('input', { event: { action: 'space', dir: 'right' } });
+    cA.cmd('input', { event: { action: 'dock' } });
+    const fMac = await cA.waitAfter(curMac, x => x.type === 'frame', 7000, 'frame after mac actions').catch(() => null);
+    ok('Mac 专属动作（space / dock）在非 macOS 被控端上被安全忽略、会话继续', !!fMac && (await apiSelf(B)).state === 'controlled');
   }
   await releaseVia(cA, selfB.deviceId);
   sb = await apiSelf(B);
@@ -332,8 +338,8 @@ try {
     const unlocked = await cA.waitAfter(cur3, x => x.type === 'frame' && x.stats && x.stats.lockMax === false && x.stats.auto === true, 6000, 'unlock');
     ok('解锁后回到自动模式', unlocked.stats.auto === true && unlocked.stats.lockMax === false);
     // 多显示器列表
-    ok('被控端返回显示器列表（分辨率+主副）', Array.isArray(selfB.monitors) && selfB.monitors.length >= 1 && selfB.monitors[0].width > 0 && 'primary' in selfB.monitors[0],
-      selfB.monitors?.map(x => `${x.width}x${x.height}${x.primary ? '*' : ''}`).join(','));
+    ok('被控端返回显示器列表（分辨率+主副+全局坐标）', Array.isArray(selfB.monitors) && selfB.monitors.length >= 1 && selfB.monitors[0].width > 0 && 'primary' in selfB.monitors[0] && typeof selfB.monitors[0].x === 'number' && typeof selfB.monitors[0].y === 'number',
+      selfB.monitors?.map(x => `${x.width}x${x.height}${x.primary ? '*' : ''}@${x.x},${x.y}`).join(','));
     ok('会话带显示器列表可供切换', Array.isArray(m.monitors) && m.monitors.length >= 1);
   }
 

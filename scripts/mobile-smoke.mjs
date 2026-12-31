@@ -107,6 +107,7 @@ try {
     const page = await fetch(`${mbase}/`, { headers: { Cookie: cookie } });
     const html = await page.text();
     ok('带 Cookie 可打开手机控制台页面', page.status === 200 && html.includes('Remote Fleet') && html.includes('touchBar'));
+    ok('手机页面含 Mac Dock / 滑屏按钮（peer-v30）', html.includes('tkDock') && html.includes('dockBtn') && html.includes('tkPrev') && html.includes('tkNext'));
     const selfResp = await fetch(`${mbase}/api/self`, { headers: { Cookie: cookie } });
     const self = await selfResp.json();
     ok('带 Cookie 可读取接口数据', selfResp.status === 200 && self.deviceId && self.version);
