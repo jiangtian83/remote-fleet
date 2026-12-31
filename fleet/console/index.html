@@ -113,6 +113,13 @@
         </div>
         <div id="uploadBar" class="upload-bar hidden"><div id="uploadFill"></div><span id="uploadText"></span></div>
         <div id="touchBar" class="touch-bar hidden" aria-label="触屏操作栏">
+          <button id="tkOrient" data-tk="orient" class="hidden" title="切换横屏 / 竖屏（竖着拿手机时把画面旋转 90° 铺满整屏）">转竖屏</button>
+          <button id="tkMax" data-tk="max" title="横屏全屏 / 还原（进入会话时已自动全屏横屏）">横屏全屏</button>
+          <button id="tkDock" data-tk="dock" class="hidden" title="调出被控 Mac 的 Dock">Dock</button>
+          <button id="tkPrev" data-tk="prev" class="hidden" title="向左滑屏：上一块屏 / 左边的桌面（也可三指左右滑）">◀ 屏</button>
+          <button id="tkNext" data-tk="next" class="hidden" title="向右滑屏：下一块屏 / 右边的桌面（也可三指左右滑）">屏 ▶</button>
+          <button id="tkKb" data-tk="keyboard" title="唤起输入法">键盘</button>
+          <button id="tkZoom" data-tk="zoom" title="画面缩放（也可双指捏合放大）">缩放 1×</button>
           <button id="tkRight" data-tk="right" title="下一次点按改为鼠标右键">右键</button>
           <button data-tk="esc" title="Esc">Esc</button>
           <button data-tk="tab" title="Tab">Tab</button>
@@ -122,14 +129,7 @@
           <button data-tk="alt" title="粘滞 Alt：下一次点按/按键带上 Alt">Alt</button>
           <button data-tk="wheelup" title="向上滚动">▲</button>
           <button data-tk="wheeldown" title="向下滚动">▼</button>
-          <button id="tkDock" data-tk="dock" class="hidden" title="调出被控 Mac 的 Dock">Dock</button>
-          <button id="tkPrev" data-tk="prev" class="hidden" title="向左滑屏：上一块屏 / 左边的桌面（也可三指左右滑）">◀ 屏</button>
-          <button id="tkNext" data-tk="next" class="hidden" title="向右滑屏：下一块屏 / 右边的桌面（也可三指左右滑）">屏 ▶</button>
-          <button id="tkZoom" data-tk="zoom" title="画面缩放（也可双指捏合放大）">缩放 1×</button>
-          <button id="tkKb" data-tk="keyboard" title="唤起输入法">键盘</button>
-          <button id="tkOrient" data-tk="orient" class="hidden" title="切换横屏 / 竖屏（竖着拿手机时把画面旋转 90° 铺满整屏）">转竖屏</button>
           <button id="tkViewOnly" data-tk="viewonly" title="仅查看：只显示画面，不向对方发送键鼠">仅查看</button>
-          <button id="tkMax" data-tk="max" title="横屏全屏 / 还原（进入会话时已自动全屏横屏）">横屏全屏</button>
           <button id="tkLeave" data-tk="leave" class="danger" title="释放控制">释放</button>
         </div>
       </div>
@@ -292,6 +292,6 @@
 
   <input type="file" id="fileInput" class="hidden">
   <div id="toast" class="toast hidden"></div>
-  <script type="module" src="/app.js?v=peer-v37"></script>
+  <script type="module" src="/app.js?v=peer-v38"></script>
 </body>
 </html>

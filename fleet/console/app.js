@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v37'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v38'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -732,27 +732,39 @@ let lastCursorInputAt = 0;    // 本机最近一次发鼠标事件的时间：�
 let lastTouchPointerAt = 0;   // 最近一次触摸操作时间：触摸时在鼠标热点处画圆环，手指按在哪、热点就在哪
 let lastFrameImg = null;
 let cursorRedrawPending = false;
-function drawCursorOverlay(ctx, cv) {
+let frameDpr = 1;
+// 统一画面变换：旋转 / 适配 / 缩放 / 平移全部在 canvas 2D 绘制里完成，DOM 完全不旋转。
+// 帧像素 (fx,fy) → canvas 位图 (bx,by)：
+//   bx = cw/2 + ox + (rot ? -(fy-fh/2) : (fx-fw/2)) * scale
+//   by = ch/2 + oy + (rot ?  (fx-fw/2) : (fy-fh/2)) * scale
+function viewParams() {
+  const cv = els.screen;
+  const cw = cv.width || 1, ch = cv.height || 1;
+  const size = session?.peer ? frameSize.get(session.peer.id) : null;
+  const fw = size?.width || cw, fh = size?.height || ch;
+  const rot = isForcedLandscape();
+  // 强制横屏时画面顺时针旋转 90°：旋转后的宽高是 fh × fw
+  const base = rot ? Math.min(cw / fh, ch / fw) : Math.min(cw / fw, ch / fh);
+  return { cw, ch, fw, fh, rot, base, scale: base * (viewZoom.s || 1), ox: viewZoom.ox, oy: viewZoom.oy };
+}
+function drawCursorOverlay(ctx, vp) {
   if (!remoteCursor) return;
   if (!Number.isFinite(remoteCursor.x) || !Number.isFinite(remoteCursor.y)) return;
-  const x = remoteCursor.x * cv.width, y = remoteCursor.y * cv.height;
-  const cssW = cv.clientWidth || cv.width || 1;
-  const s = Math.max(1, cv.width / 500);
-  const u = cv.width / cssW;   // 1 CSS 像素对应的位图像素
+  const fx = remoteCursor.x * vp.fw, fy = remoteCursor.y * vp.fh;
+  const unit = frameDpr / Math.max(0.0001, vp.scale); // 补偿画面缩放，让箭头与触控环视觉大小恒定
   ctx.save();
-  ctx.translate(x, y);
+  ctx.translate(fx, fy);
+  ctx.scale(unit, unit);
   // 触摸屏操作时：在热点画一圈触控指示环（半径约 11 CSS 像素），让「点在哪 / 鼠标在哪」一眼对上
   if (Date.now() - lastTouchPointerAt < 2600) {
-    const r = 11 * u;
-    ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2);
+    ctx.beginPath(); ctx.arc(0, 0, 11, 0, Math.PI * 2);
     ctx.fillStyle = 'rgba(255,255,255,.20)'; ctx.fill();
-    ctx.shadowColor = 'rgba(0,0,0,.65)'; ctx.shadowBlur = 3 * u;
-    ctx.lineWidth = 2.2 * u; ctx.strokeStyle = 'rgba(255,255,255,.95)'; ctx.stroke();
+    ctx.shadowColor = 'rgba(0,0,0,.65)'; ctx.shadowBlur = 3;
+    ctx.lineWidth = 2.2; ctx.strokeStyle = 'rgba(255,255,255,.95)'; ctx.stroke();
     ctx.shadowColor = 'transparent';
-    ctx.lineWidth = 1.1 * u; ctx.strokeStyle = 'rgba(17,24,39,.85)';
-    ctx.beginPath(); ctx.arc(0, 0, r - 1.2 * u, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 1.1; ctx.strokeStyle = 'rgba(17,24,39,.85)';
+    ctx.beginPath(); ctx.arc(0, 0, 9.8, 0, Math.PI * 2); ctx.stroke();
   }
-  ctx.scale(s, s);
   ctx.beginPath();
   ctx.moveTo(0, 0); ctx.lineTo(0, 15.5); ctx.lineTo(3.9, 12.1); ctx.lineTo(6.6, 18); ctx.lineTo(9.4, 16.7); ctx.lineTo(6.7, 10.9); ctx.lineTo(11.6, 10.6); ctx.closePath();
   ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 2.5; ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 1;
@@ -761,13 +773,22 @@ function drawCursorOverlay(ctx, cv) {
   ctx.lineWidth = 1.2; ctx.strokeStyle = '#111827'; ctx.lineJoin = 'round'; ctx.stroke();
   ctx.restore();
 }
+function drawFrameImg(ctx, img, vp) {
+  ctx.save();
+  ctx.translate(vp.cw / 2 + vp.ox, vp.ch / 2 + vp.oy);
+  if (vp.rot) ctx.rotate(Math.PI / 2);
+  ctx.scale(vp.scale, vp.scale);
+  ctx.drawImage(img, -vp.fw / 2, -vp.fh / 2, vp.fw, vp.fh);
+  drawCursorOverlay(ctx, vp);
+  ctx.restore();
+}
 function refreshCursorOverlay() {
   if (!session) return;
   const cv = els.screen;
   if (!cv.width || !cv.height) return;
   const ctx = cv.getContext('2d');
-  if (lastFrameImg) { try { ctx.drawImage(lastFrameImg, 0, 0, cv.width, cv.height); } catch {} }
-  drawCursorOverlay(ctx, cv);
+  ctx.fillStyle = '#0b1220'; ctx.fillRect(0, 0, cv.width, cv.height);
+  if (lastFrameImg) { try { drawFrameImg(ctx, lastFrameImg, viewParams()); } catch {} }
 }
 function scheduleCursorOverlay() {
   if (cursorRedrawPending) return;
@@ -790,13 +811,11 @@ async function pumpSessionFrame() {
       img.src = 'data:image/jpeg;base64,' + m.data;
       await img.decode();
       if (!session) continue;
-      const cv = els.screen;
-      if (cv.width !== m.width || cv.height !== m.height) { cv.width = m.width; cv.height = m.height; }
-      const ctx = cv.getContext('2d');
-      ctx.drawImage(img, 0, 0, cv.width, cv.height);
-      lastFrameImg = img;
+      fitCanvasSize();
       if (m.cursor !== undefined && Date.now() - lastCursorInputAt > 450) remoteCursor = m.cursor || null;
-      drawCursorOverlay(ctx, cv);
+      const ctx = els.screen.getContext('2d');
+      drawFrameImg(ctx, img, viewParams());
+      lastFrameImg = img;
       fpsFrames.push(Date.now());
       const cut = Date.now() - 1000;
       while (fpsFrames.length && fpsFrames[0] < cut) fpsFrames.shift();
@@ -814,6 +833,16 @@ function clearScreen() {
   cv.style.width = ''; cv.style.height = '';
   if (cv.width && cv.height) { try { cv.getContext('2d').clearRect(0, 0, cv.width, cv.height); } catch {} }
 }
+function fitCanvasSize() {
+  const cv = els.screen, stage = els.stage;
+  if (!cv || !stage) return;
+  const cssW = Math.max(1, Math.round(cv.clientWidth || stage.clientWidth || 1));
+  const cssH = Math.max(1, Math.round(cv.clientHeight || stage.clientHeight || 1));
+  frameDpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+  const bw = Math.round(cssW * frameDpr), bh = Math.round(cssH * frameDpr);
+  if (cv.width !== bw) cv.width = bw;
+  if (cv.height !== bh) cv.height = bh;
+}
 function fitStage() {
   if (!session || !session.peer) return;
   const cv = els.screen;
@@ -826,15 +855,24 @@ function fitStage() {
   const availW = Math.max(0, stage.clientWidth - padX);
   const availH = Math.max(0, stage.clientHeight - padY);
   if (!availW || !availH) return;
-  const ratio = size.width / size.height;
-  const zoomed = els.session.classList.contains('maximized');
-  // 触屏设备（手机）竖屏下画面本来就小，直接铺满可用宽度，再用缩放 / 拖动看细节
-  const touch = document.body.classList.contains('has-touch');
-  const fraction = zoomed ? 1 : touch ? 1 : 0.8;
-  const w = Math.min(availW * fraction, availH * fraction * ratio);
+  let w, h;
+  if (isForcedLandscape()) {
+    // 强制横屏：canvas 本身不旋转，铺满整个 stage；90° 旋转在 canvas 2D 绘制里完成
+    w = availW; h = availH;
+  } else {
+    const ratio = size.width / size.height;
+    const zoomed = els.session.classList.contains('maximized');
+    const touch = document.body.classList.contains('has-touch');
+    const fraction = zoomed ? 1 : touch ? 1 : 0.8;
+    w = Math.min(availW * fraction, availH * fraction * ratio);
+    h = w / ratio;
+  }
   cv.style.width = Math.round(w) + 'px';
-  cv.style.height = Math.round(w / ratio) + 'px';
-  try { clampViewZoom(); applyViewZoom(); } catch {}
+  cv.style.height = Math.round(h) + 'px';
+  cv.style.transform = ''; cv.style.transformOrigin = ''; cv.style.willChange = '';
+  fitCanvasSize();
+  try { clampViewZoom(); } catch {}
+  scheduleCursorOverlay();
 }
 
 // ---------- 输入转发 ----------
@@ -862,40 +900,23 @@ function toViewCoords(clientX, clientY) {
   const size = session?.peer ? frameSize.get(session.peer.id) : null;
   if (!size || !size.width || !size.height) return null;
   const cv = els.screen;
-  if (isForcedLandscape()) {
-    // 强制横屏：此时 canvas 被祖先的 rotate(90deg) 旋转，个别手机浏览器对旋转后的 getBoundingClientRect
-    // 有偏差；这里改为按未变换的布局尺寸和已知变换直接反算，保证触点与鼠标指针严格一致。
-    const s = els.session;
-    let lx = 0, ly = 0, el = cv, ok = false;
-    while (el) {
-      if (el === s) { ok = true; break; }
-      lx += el.offsetLeft; ly += el.offsetTop;
-      el = el.offsetParent;
-    }
-    const w = cv.offsetWidth, h = cv.offsetHeight;
-    if (ok && w > 0 && h > 0) {
-      // 会话变换：translateX(窗口宽) rotate(90deg) 且固定在 (0,0) ⇒ screenX = 高 - localY, screenY = localX
-      const localX = clientY;
-      const localY = s.offsetHeight - clientX;
-      // 反向应用 canvas 自身的缩放 / 平移（transform-origin: 50% 50%）
-      const zs = viewZoom.s || 1;
-      const u = (localX - lx - w / 2 - viewZoom.ox) / zs + w / 2;
-      const v = (localY - ly - h / 2 - viewZoom.oy) / zs + h / 2;
-      if (u < -0.5 || u > w + 0.5 || v < -0.5 || v > h + 0.5) return null;
-      return {
-        x: Math.round(Math.min(1, Math.max(0, u / w)) * size.width),
-        y: Math.round(Math.min(1, Math.max(0, v / h)) * size.height)
-      };
-    }
-    const rect = cv.getBoundingClientRect();
-    if (!rect.width || !rect.height) return null;
-    if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
-    return { x: Math.round((clientY - rect.top) / rect.height * size.width), y: Math.round((rect.right - clientX) / rect.width * size.height) };
-  }
   const rect = cv.getBoundingClientRect();
   if (!rect.width || !rect.height) return null;
   if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
-  return { x: Math.round((clientX - rect.left) / rect.width * size.width), y: Math.round((clientY - rect.top) / rect.height * size.height) };
+  // canvas 没有任何 CSS transform，getBoundingClientRect 在真机上也始终准确；
+  // 旋转 / 缩放 / 平移统一按 viewParams() 反算，触点与画出的箭头严格同源。
+  const vp = viewParams();
+  const bx = (clientX - rect.left) / rect.width * vp.cw;
+  const by = (clientY - rect.top) / rect.height * vp.ch;
+  const dbx = bx - vp.cw / 2 - vp.ox;
+  const dby = by - vp.ch / 2 - vp.oy;
+  const fx = vp.rot ? vp.fw / 2 + dby / vp.scale : vp.fw / 2 + dbx / vp.scale;
+  const fy = vp.rot ? vp.fh / 2 - dbx / vp.scale : vp.fh / 2 + dby / vp.scale;
+  if (fx < -0.5 || fx > vp.fw + 0.5 || fy < -0.5 || fy > vp.fh + 0.5) return null;
+  return {
+    x: Math.round(Math.min(1, Math.max(0, fx / vp.fw)) * size.width),
+    y: Math.round(Math.min(1, Math.max(0, fy / vp.fh)) * size.height)
+  };
 }
 function moveIme(ev) {
   const rect = els.stage.getBoundingClientRect();
@@ -958,60 +979,55 @@ els.stage.addEventListener('drop', ev => {
 });
 
 // ---------- 画面缩放 / 平移（手机端：双指捏合、触屏栏「缩放」按钮；单指始终控制鼠标） ----------
-// 手机竖屏把 1920×1080 的远端桌面缩得极小，需要放大后拖动画面才能看清并操作其他区域。
-// 只改 canvas 的 CSS transform，坐标换算 toViewCoords() 用 getBoundingClientRect() 自动适配。
+// 缩放 / 平移都作用在 canvas 2D 绘制变换里（ox/oy 为 canvas 位图像素），DOM 保持不旋转不缩放，
+// 所以 toViewCoords() 与画出来的箭头始终使用同一套参数，真机上不会因旋转元素布局差异而错开。
 const viewZoom = { s: 1, ox: 0, oy: 0 };
 const VIEW_ZOOM_MIN = 1, VIEW_ZOOM_MAX = 6;
-function applyViewZoom() {
-  const cv = els.screen;
-  if (!cv) return;
-  if (viewZoom.s <= 1.001) {
-    viewZoom.s = 1; viewZoom.ox = 0; viewZoom.oy = 0;
-    cv.style.transform = ''; cv.style.transformOrigin = ''; cv.style.willChange = '';
-  } else {
-    cv.style.transformOrigin = '50% 50%';
-    cv.style.willChange = 'transform';
-    cv.style.transform = `translate(${viewZoom.ox.toFixed(1)}px, ${viewZoom.oy.toFixed(1)}px) scale(${viewZoom.s.toFixed(3)})`;
-  }
-  updateZoomLabel();
-}
 function clampViewZoom() {
-  const st = els.stage, cv = els.screen;
-  if (!st || !cv) return;
+  const cv = els.screen;
+  if (!cv || !cv.width) return;
   viewZoom.s = Math.min(VIEW_ZOOM_MAX, Math.max(VIEW_ZOOM_MIN, viewZoom.s));
   if (viewZoom.s <= 1.001) { viewZoom.s = 1; viewZoom.ox = 0; viewZoom.oy = 0; return; }
-  const w = cv.clientWidth * viewZoom.s, h = cv.clientHeight * viewZoom.s;
-  const maxX = Math.max(0, (w - st.clientWidth) / 2), maxY = Math.max(0, (h - st.clientHeight) / 2);
+  const vp = viewParams();
+  const dw = (vp.rot ? vp.fh : vp.fw) * vp.scale;
+  const dh = (vp.rot ? vp.fw : vp.fh) * vp.scale;
+  const maxX = Math.max(0, (dw - vp.cw) / 2), maxY = Math.max(0, (dh - vp.ch) / 2);
   viewZoom.ox = Math.min(maxX, Math.max(-maxX, viewZoom.ox));
   viewZoom.oy = Math.min(maxY, Math.max(-maxY, viewZoom.oy));
 }
 function setViewZoom(next, anchorClientX, anchorClientY) {
-  const st = els.stage, cv = els.screen;
-  if (!st || !cv) return;
+  const cv = els.screen;
+  if (!cv || !cv.width) return;
+  const vp = viewParams();
   const prev = viewZoom.s;
   const ns = Math.min(VIEW_ZOOM_MAX, Math.max(VIEW_ZOOM_MIN, next));
   if (Math.abs(ns - prev) < 0.001) return;
-  const r = st.getBoundingClientRect();
+  const r = cv.getBoundingClientRect();
   const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  let ax = (anchorClientX ?? cx) - cx, ay = (anchorClientY ?? cy) - cy;
-  if (isForcedLandscape()) { const t = ax; ax = ay; ay = -t; }
-  // 缩放前锚点相对画面中心的偏移为 ax - ox；缩放后保持锚点不动：ox' = ax - (ax - ox) * (ns / prev)
-  viewZoom.ox = ax - (ax - viewZoom.ox) * (ns / prev);
-  viewZoom.oy = ay - (ay - viewZoom.oy) * (ns / prev);
+  const bx = ((anchorClientX ?? cx) - cx) / Math.max(1, r.width) * vp.cw;
+  const by = ((anchorClientY ?? cy) - cy) / Math.max(1, r.height) * vp.ch;
+  // 缩放前锚点相对画面中心的偏移为 bx - ox；缩放后保持锚点不动：ox' = bx - (bx - ox) * (ns / prev)
+  viewZoom.ox = bx - (bx - viewZoom.ox) * (ns / prev);
+  viewZoom.oy = by - (by - viewZoom.oy) * (ns / prev);
   viewZoom.s = ns;
   clampViewZoom();
-  applyViewZoom();
+  scheduleCursorOverlay();
+  updateZoomLabel();
 }
 function panViewZoom(dx, dy) {
   if (viewZoom.s <= 1.001) return;
-  viewZoom.ox += dx; viewZoom.oy += dy;
+  const cv = els.screen;
+  const r = cv.getBoundingClientRect();
+  const k = cv.width / Math.max(1, r.width);
+  viewZoom.ox += dx * k; viewZoom.oy += dy * k;
   clampViewZoom();
-  applyViewZoom();
+  scheduleCursorOverlay();
 }
 function resetViewZoom() {
   if (viewZoom.s === 1 && !viewZoom.ox && !viewZoom.oy) return;
   viewZoom.s = 1; viewZoom.ox = 0; viewZoom.oy = 0;
-  applyViewZoom();
+  scheduleCursorOverlay();
+  updateZoomLabel();
 }
 function updateZoomLabel() {
   const b = els.tkZoom || (els.touchBar && els.touchBar.querySelector('button[data-tk="zoom"]'));
@@ -1045,16 +1061,16 @@ els.stage.addEventListener('touchstart', ev => {
     if (p) sendInput({ action: 'move', ...p });
   } else if (ev.touches.length === 2) {
     const t0 = ev.touches[0], t1 = ev.touches[1];
-    const r = els.stage.getBoundingClientRect();
-    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const cv = els.screen;
+    const r = cv.getBoundingClientRect();
     const mxs = (t0.clientX + t1.clientX) / 2, mys = (t0.clientY + t1.clientY) / 2;
-    let mx0 = mxs - cx, my0 = mys - cy;
-    if (isForcedLandscape()) { const t = mx0; mx0 = my0; my0 = -t; }
+    const bx0 = (mxs - (r.left + r.width / 2)) / Math.max(1, r.width) * cv.width;
+    const by0 = (mys - (r.top + r.height / 2)) / Math.max(1, r.height) * cv.height;
     touchState = {
       mode: 'two', startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0,
       twoY: isForcedLandscape() ? -mxs : mys, d0: touchDist(t0, t1), pinch: false,
       s0: viewZoom.s, ox0: viewZoom.ox, oy0: viewZoom.oy,
-      mx0, my0, lastMx: mxs, lastMy: mys
+      bx0, by0, lastMx: mxs, lastMy: mys
     };
   }
 }, { passive: false });
@@ -1090,29 +1106,27 @@ els.stage.addEventListener('touchmove', ev => {
     const mx = (t0.clientX + t1.clientX) / 2, my = (t0.clientY + t1.clientY) / 2;
     if (!touchState.pinch && touchState.d0 > 0 && Math.abs(d - touchState.d0) > 14) touchState.pinch = true;
     if (touchState.pinch) {
-      // 以双指中点为锚缩放（同时跟随双指移动平移）
-      const r = els.stage.getBoundingClientRect();
-      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      // 以双指中点为锚缩放（同时跟随双指移动平移）；坐标都在 canvas 位图空间，旋转不影响
+      const cv = els.screen;
+      const r = cv.getBoundingClientRect();
       const nextS = Math.min(VIEW_ZOOM_MAX, Math.max(VIEW_ZOOM_MIN, touchState.s0 * (d / touchState.d0)));
-      let lx = mx - cx, ly = my - cy;
-      if (isForcedLandscape()) { const t = lx; lx = ly; ly = -t; }
-      const w0x = (touchState.mx0 - touchState.ox0) / touchState.s0;
-      const w0y = (touchState.my0 - touchState.oy0) / touchState.s0;
+      const bx = (mx - (r.left + r.width / 2)) / Math.max(1, r.width) * cv.width;
+      const by = (my - (r.top + r.height / 2)) / Math.max(1, r.height) * cv.height;
+      const w0x = (touchState.bx0 - touchState.ox0) / touchState.s0;
+      const w0y = (touchState.by0 - touchState.oy0) / touchState.s0;
       viewZoom.s = nextS;
-      viewZoom.ox = lx - w0x * nextS;
-      viewZoom.oy = ly - w0y * nextS;
+      viewZoom.ox = bx - w0x * nextS;
+      viewZoom.oy = by - w0y * nextS;
       clampViewZoom();
-      applyViewZoom();
+      scheduleCursorOverlay();
+      updateZoomLabel();
       return;
     }
     if (viewZoom.s > 1.02) {
-      // 已放大：双指拖动平移画面；单指仍然是在移动鼠标，永远指向手指所在位置
+      // 已放大：双指拖动平移画面（屏幕位移直接作用于画布显示）；单指仍然是在移动鼠标，永远指向手指所在位置
       const dx = mx - touchState.lastMx, dy = my - touchState.lastMy;
       touchState.lastMx = mx; touchState.lastMy = my;
-      if (Math.abs(dx) + Math.abs(dy) > 0.5) {
-        const dl = screenDeltaToLocal(dx, dy);
-        panViewZoom(dl.x, dl.y);
-      }
+      if (Math.abs(dx) + Math.abs(dy) > 0.5) panViewZoom(dx, dy);
       return;
     }
     const y = isForcedLandscape() ? -mx : my;
@@ -1181,7 +1195,9 @@ function isMacTarget() { return String(session?.peer?.os || '').toLowerCase() ==
 function sendMacDock() {
   if (!isControllable()) return toast('尚未取得控制权', true);
   if (!isMacTarget()) return;
+  lastTouchPointerAt = Date.now();
   sendInput({ action: 'dock' });
+  toast('正在把鼠标移到被控 Mac 的 Dock 栏（自动隐藏的 Dock 会弹出）…');
   // 结果由被控端回执（controller_notice → toast）：自动隐藏的 Dock 会弹出来；常驻显示的则会把指针移到 Dock 上
 }
 // 左右滑屏：Mac 接了多块显示器时切换查看 / 操作的那块屏；只有一块屏时切换 Mac 的桌面空间 / 全屏应用（等同三指左右滑）
@@ -1222,7 +1238,7 @@ function exitFullscreenAndUnlock() {
   try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch {}
 }
 // 横屏锁定：Android Chrome 只有 HTTPS 安全上下文 + 全屏 + 用户手势内同步调用才生效；
-// 明文 HTTP 手机接入 / iOS Safari / 微信内置等一律失败，由下面的 CSS 旋转兜底（整个会话顺时针转 90°，坐标同步换算）
+// 明文 HTTP 手机接入 / iOS Safari / 微信内置等一律失败，由下面的 canvas 内 90° 旋转兜底（DOM 不旋转）
 function lockLandscapeTry() {
   try {
     if (isTouchClient() && screen.orientation && typeof screen.orientation.lock === 'function') {
@@ -1231,18 +1247,15 @@ function lockLandscapeTry() {
     }
   } catch {}
 }
-// ---------- 横屏 / 竖屏（peer-v37 重写） ----------
-// 竖着拿手机时把 #session 顺时针旋转 90°、宽高互换铺满整屏；手机物理横过来后自动取消；横过来再转回竖屏会自动恢复。
-// autoLandscape=true：竖屏视口时自动转成横屏；点「转竖屏」/「退出全屏」后置 false（回到竖屏普通界面）；
+// ---------- 横屏 / 竖屏（peer-v38 重写） ----------
+// 竖着拿手机时强制横屏：#session 不旋转，只有画面在 canvas 2D 里顺时针旋转 90°，
+// 底部触屏栏保持水平排列且关键按钮始终可见；手机物理横过来后自动取消旋转。
+// autoLandscape=true：竖屏视口自动横屏；点「转竖屏」/「退出全屏」置 false（回到竖屏普通界面）；
 // 点「转横屏」/「横屏全屏」置回 true。任何时刻都能手动切换。
 let flSig = '';
 let autoLandscape = true;
 function isForcedLandscape() { return document.body.classList.contains('force-landscape'); }
 function isPortraitViewport() { return window.innerHeight > window.innerWidth + 20; }
-// 屏幕坐标位移 → 会话内容自身坐标位移（强制横屏时内容顺时针旋转了 90°）
-function screenDeltaToLocal(dx, dy) {
-  return isForcedLandscape() ? { x: dy, y: -dx } : { x: dx, y: dy };
-}
 function flWanted() {
   const s = els.session;
   return !!(isTouchClient() && autoLandscape && s && session && !s.classList.contains('hidden')
@@ -1251,10 +1264,12 @@ function flWanted() {
 function updateOrientButton() {
   const b = els.tkOrient;
   if (!b) return;
+  // 物理竖屏时始终显示（无论当前是否强制横屏），随时可一键切换；物理横屏时本来就是横屏，隐藏按钮
   const show = isTouchClient() && !!session && isPortraitViewport();
   b.classList.toggle('hidden', !show);
-  b.textContent = isForcedLandscape() ? '转竖屏' : '转横屏';
-  b.classList.toggle('active', isForcedLandscape());
+  const land = isForcedLandscape();
+  b.textContent = land ? '转竖屏' : '转横屏';
+  b.classList.toggle('active', land);
 }
 function applyForceLandscape(quiet = false) {
   const s = els.session;
@@ -1280,32 +1295,22 @@ function applyForceLandscape(quiet = false) {
     try { resetViewZoom(); } catch {}
     if (on) {
       try { window.scrollTo(0, 0); } catch {}
-      if (!quiet) toast('已横屏铺满：把手机横过来即为横屏全屏；点底部「转竖屏」可切回竖屏普通界面');
+      if (!quiet) toast('已自动横屏：点底部「转竖屏」可切回竖屏普通界面');
     }
   }
   updateOrientButton();
   requestAnimationFrame(fitStage);
 }
-// 进入横屏全屏：requestFullscreen 与方向锁都在点击手势里同步发起；全屏被拒（HTTP / iOS / 微信）就退化为 CSS 铺满 + 旋转
+// 进入横屏全屏：requestFullscreen 与方向锁都在点击手势里同步发起；全屏被拒（HTTP / iOS / 微信）就退化为铺满 + canvas 内旋转
 function enterLandscapeFullscreen(auto = false) {
   if (!isTouchClient() || !els.session || !session) return;
   autoLandscape = true;
+  cssMax = true; applyMaxState(true);
   const req = els.session.requestFullscreen || els.session.webkitRequestFullscreen;
-  let p = null;
   if (!document.fullscreenElement && req) {
-    try { p = req.call(els.session, { navigationUI: 'hide' }); } catch { p = null; }
+    try { const p = req.call(els.session, { navigationUI: 'hide' }); if (p && p.catch) p.catch(() => {}); } catch {}
   }
-  lockLandscapeTry(); // 同步调用，部分浏览器要求全屏请求同一手势内；失败就靠 CSS 旋转
-  const settleFallback = () => {
-    // 无论全屏成功与否都进入铺满 + 横屏：修掉「全屏成功了但方向锁失败 → 卡在竖屏」的问题
-    cssMax = true; applyMaxState(true);
-    applyForceLandscape(true);
-    requestAnimationFrame(fitStage);
-  };
-  if (!document.fullscreenElement) {
-    if (p && typeof p.then === 'function') p.then(settleFallback, settleFallback);
-    else settleFallback();
-  }
+  lockLandscapeTry(); // 同步调用，部分浏览器要求全屏请求同一手势内；失败就靠画布旋转
   applyForceLandscape(); // 马上先把画面转成横屏（不等全屏结果 / 不依赖锁方向）
   requestAnimationFrame(fitStage);
 }
@@ -1343,10 +1348,9 @@ function toggleMaximized() {
   }
   enterLandscapeFullscreen(false);
 }
-// 触屏栏「转横屏 / 转竖屏」按钮：只切换显示方向（含全屏铺满），任何手机浏览器都能用，不依赖方向锁 / 全屏权限
+// 触屏栏「转横屏 / 转竖屏」按钮：任何时刻都能切换，不依赖方向锁 / 全屏权限
 function toggleOrientation() {
   if (!session || !isTouchClient()) return;
-  if (!isPortraitViewport()) { toast('手机当前已经是横屏（把手机竖过来后可在竖屏下点「转横屏」）'); return; }
   if (isForcedLandscape()) {
     autoLandscape = false;
     cssMax = false;
@@ -1354,12 +1358,12 @@ function toggleOrientation() {
     applyMaxState(false);
     applyForceLandscape(true);
     updateOrientButton();
-    toast('已转成竖屏：点底部「转横屏」可再转回横屏');
+    toast('已转成竖屏：点「转横屏」可再转回横屏');
   } else {
     autoLandscape = true;
     enterLandscapeFullscreen(false);
     updateOrientButton();
-    toast('已转成横屏：把手机横过来即可横屏操作；点底部「转竖屏」可切回竖屏');
+    toast('已转成横屏：点「转竖屏」可切回竖屏');
   }
 }
 document.addEventListener('fullscreenchange', () => {

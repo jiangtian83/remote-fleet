@@ -450,7 +450,7 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
 .client-mobile.in-session .toast { bottom: 66px; }
 /* 缩放后的画面用 transform 平移；触屏手势在 app.js 里处理（单指平移、双指捏合） */
 .stage { overflow: hidden; }
-.stage canvas { will-change: transform; transform-origin: 50% 50%; }
+.stage canvas { will-change: auto; transform-origin: 50% 50%; }
 
 /* ---------- peer-v27：手机主控说明条 + 横屏全屏（控制会话铺满整屏并避开刘海/手势条） ---------- */
 .mobile-notice { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: #eff6ff; border: 1px solid #bfdbfe; color: #1e3a8a; font-size: 13px; line-height: 1.7; }
@@ -470,25 +470,30 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
   .client-mobile.in-session .touch-bar button { padding: 7px 10px; font-size: 12px; min-width: 40px; }
 }
 
-/* ---------- peer-v28：竖屏时强制横屏（浏览器拒绝全屏 / 不支持方向锁定时的兜底） ---------- */
+/* ---------- peer-v38：竖屏时强制横屏（浏览器拒绝全屏 / 不支持方向锁定时的兜底） ----------
+   DOM 不旋转：只有画面在 canvas 2D 里顺时针转 90°，触屏栏保持水平且关键按钮始终可见 */
 body.force-landscape { overflow: hidden; overscroll-behavior: none; }
 .client-mobile.in-session { overscroll-behavior: none; }
 body.force-landscape #session {
-  position: fixed; top: 0; left: 0; right: auto; bottom: auto;
-  width: var(--fl-h, 100vh); height: var(--fl-w, 100vw);
+  position: fixed; top: 0; left: 0;
+  width: 100vw; height: 100vh; height: 100dvh;
   min-height: 0; max-height: none; max-width: none;
   margin: 0; padding: 0; border-radius: 0;
   background: #0b1220;
-  transform-origin: 0 0;
-  transform: translateX(var(--fl-w, 100vw)) rotate(90deg);
+  transform: none;
   z-index: 60;
   overflow: hidden;
 }
 body.force-landscape #session .session-bar,
 body.force-landscape #session .session-sub { display: none; }
-body.force-landscape #session .stage { border-radius: 0; padding: 0; }
+body.force-landscape #session .stage { border-radius: 0; padding: 0; flex: 1 1 auto; min-height: 0; }
 body.force-landscape #session .touch-bar {
   flex: none;
-  padding: 4px 8px calc(4px + env(safe-area-inset-left)) 8px;
+  flex-wrap: wrap;
+  overflow-x: visible;
+  justify-content: flex-start;
+  gap: 5px;
+  padding: 4px 6px calc(4px + env(safe-area-inset-bottom)) 6px;
 }
-body.force-landscape #session .toast { bottom: 12px; }
+body.force-landscape #session .touch-bar button { padding: 6px 8px; min-width: 40px; font-size: 12px; }
+body.force-landscape #session .toast { bottom: 116px; }

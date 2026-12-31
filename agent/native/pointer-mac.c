@@ -156,41 +156,50 @@ static int rfDockOrientation(void) {
   }
   return r;
 }
-// 平移到 edge 点的过程：先从离边 8px 移进去，再触边并轻微抖动一下，确保自动隐藏的 Dock 被唤出
+// 用连续 HID 鼠标移动事件滑向边缘：CGWarpMouseCursorPosition 是「瞬移」，macOS 自动隐藏 Dock 的
+// hot-edge 经常不认；连续的 kCGEventMouseMoved（kCGHIDEventTap）才会被 Dock 当作真手滑到边缘。
+static void rfGlideMouse(double x0, double y0, double x1, double y1, int steps) {
+  CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+  for (int i = 1; i <= steps; i++) {
+    double t = (double)i / (double)steps;
+    CGPoint p = CGPointMake(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
+    CGEventRef ev = CGEventCreateMouseEvent(src, kCGEventMouseMoved, p, kCGMouseButtonLeft);
+    if (ev) { CGEventPost(kCGHIDEventTap, ev); CFRelease(ev); }
+    usleep(11000);
+  }
+  if (src) CFRelease(src);
+}
+// 平移到 edge 点：先瞬移到离边 34px，再用连续鼠标移动事件滑到边缘并沿 Dock 轻微移动，
+// 既能唤出自动隐藏的 Dock，也能让常驻 Dock 产生悬停放大 / 高亮反馈
 static void rfShowDock(int index, int hasX, double localX) {
   CGRect b;
   rfDisplayBounds(index, &b);
   int orient = rfDockOrientation();
-  double ex, ey, ix, iy;
+  double ex, ey, ix, iy, hx, hy;
   if (orient == 1) {
     ex = b.origin.x + 1; ey = b.origin.y + b.size.height / 2.0;
-    ix = ex + 8;
-    iy = ey;
-    moveCursor(ix, iy); usleep(18000);
-    moveCursor(ex, ey); usleep(28000);
-    moveCursor(ex + 1, ey); usleep(12000);
-    moveCursor(ex, ey);
+    ix = ex + 34; iy = ey;
+    hx = ex; hy = ey - 36;
   } else if (orient == 2) {
     ex = b.origin.x + b.size.width - 1; ey = b.origin.y + b.size.height / 2.0;
-    ix = ex - 8;
-    iy = ey;
-    moveCursor(ix, iy); usleep(18000);
-    moveCursor(ex, ey); usleep(28000);
-    moveCursor(ex - 1, ey); usleep(12000);
-    moveCursor(ex, ey);
+    ix = ex - 34; iy = ey;
+    hx = ex; hy = ey + 36;
   } else {
     double cx = hasX ? (b.origin.x + localX) : (b.origin.x + b.size.width / 2.0);
     double minX = b.origin.x + 2, maxX = b.origin.x + b.size.width - 3;
     if (cx < minX) cx = minX;
     if (cx > maxX) cx = maxX;
     ex = cx; ey = b.origin.y + b.size.height - 1;
-    ix = cx;
-    iy = ey - 8;
-    moveCursor(ix, iy); usleep(18000);
-    moveCursor(ex, ey); usleep(28000);
-    moveCursor(ex, ey - 1); usleep(12000);
-    moveCursor(ex, ey);
+    ix = cx; iy = ey - 34;
+    hx = cx + 36; hy = ey;
+    if (hx > maxX) hx = cx - 36;
   }
+  moveCursor(ix, iy); usleep(22000);
+  rfGlideMouse(ix, iy, ex, ey, 16);
+  moveCursor(ex, ey); usleep(24000);
+  rfGlideMouse(ex, ey, hx, hy, 6);
+  rfGlideMouse(hx, hy, ex, ey, 6);
+  moveCursor(ex, ey);
 }
 // 切换桌面空间：Control + 左/右方向键（系统「调度中心 → 切换到左边/右边一个空间」默认快捷键）
 static void rfSwitchSpace(int right) {

@@ -10,10 +10,10 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.join(__dirname, 'native', 'pointer-mac.c');
 // 文件名带版本后缀：助手源码升级后会自动重新编译，不会复用旧二进制
-// v5：修复 C 源码与系统 typeText 符号冲突导致编译失败；Dock 调起区分自动隐藏/常驻、SkyLight 直接切桌面空间、原始键码注入、焦点是否输入框
+// v6：Dock 改连续 HID 鼠标移动事件滑向边缘（CGWarp 瞬移唤不出自动隐藏 Dock）
 const BIN_CANDIDATES = [
-  path.join(__dirname, 'native', 'rf-pointer6'),
-  path.join(os.tmpdir(), `rf-pointer6-${process.arch}`)
+  path.join(__dirname, 'native', 'rf-pointer7'),
+  path.join(os.tmpdir(), `rf-pointer7-${process.arch}`)
 ];
 // 上一代助手（v3）：新版编译/启动失败时回退，至少保留鼠标移动、文本注入与旧版 Dock 命令
 const LEGACY_BIN_CANDIDATES = [

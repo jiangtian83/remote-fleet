@@ -34,7 +34,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v37';
+const VERSION = 'peer-v38';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -534,10 +534,11 @@ async function macPointerIssue() {
 // ---------- macOS 专属：调起 Dock / 左右切换桌面空间（peer-v30 起；v32 改为直接切空间 + 结果回执 + 光标） ----------
 let lastAutoDockAt = 0;
 function wakeMacActionFrames() {
-  // Dock 弹出 / 空间切换有 200ms 左右的动画：补抓几帧，控制端不用等下一个帧周期就能看到结果
+  // Dock 弹出 / 悬停高亮 / 空间切换动画约 1 秒：补抓几帧，控制端不用等下一个帧周期就能看到结果
   wakeCapture();
   setTimeout(wakeCapture, 280);
   setTimeout(wakeCapture, 760);
+  setTimeout(wakeCapture, 1250);
 }
 // 给控制端发一条「操作结果」提示（控制端控制台弹出 toast）
 function notifyController(conn, message, err = false) {
@@ -967,8 +968,8 @@ async function applyInput(ev, conn) {
   if (ev.action === 'dock') {
     const index = render.display | 0;
     const r = await macShowDock(index);
-    if (r === 'auto') notifyController(conn, '已调出 Mac 的 Dock（鼠标已停在 Dock 上，直接点图标即可）');
-    else if (r === 'always') notifyController(conn, 'Mac 的 Dock 是常驻显示，已把鼠标移到 Dock 上（画面中可见指针），直接点图标即可');
+    if (r === 'auto') notifyController(conn, '已划到屏幕边缘调出 Mac 的 Dock（鼠标已停在 Dock 上，直接点图标即可）');
+    else if (r === 'always') notifyController(conn, 'Mac 的 Dock 是常驻显示，已把鼠标滑到 Dock 上并触发展开/高亮，直接点图标即可');
     else if (r === 'legacy') notifyController(conn, '已把鼠标移到 Dock（新版原生助手暂不可用，已回退旧版：' + ((await macPointerIssue()) || '未知原因') + '）', true);
     else if (process.platform === 'darwin') notifyController(conn, '调出 Dock 失败：' + ((await macPointerIssue()) || '被控 Mac 的原生鼠标助手不可用（请确认已安装 Xcode Command Line Tools 后重启 Remote Fleet）'), true);
     return;
