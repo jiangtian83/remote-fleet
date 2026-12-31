@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v27'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v28'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -534,6 +534,7 @@ function showSessionLocal(peer, status) {
   els.tabDevices.classList.add('active');
   document.body.classList.add('in-session');
   renderSession(session);
+  applyForceLandscape();
 }
 function renderSession(m) {
   const isNewPeer = !session || !session.peer || session.peer.id !== m.peer?.id;
@@ -604,6 +605,7 @@ function renderSession(m) {
     }
   }
   if (st === 'connected' && !wasActive && session.recovered) toast('已重新连接并恢复画面');
+  applyForceLandscape();
 }
 function updateStatsText(st, rtt) {
   if (!st) return;
@@ -622,6 +624,7 @@ function updateStatsText(st, rtt) {
 }
 function closeSessionUI(showOverview = true) {
   session = null;
+  flMuted = false;
   document.body.classList.remove('in-session');
   try { resetViewZoom(); } catch {}
   resetTouchBar();
@@ -634,6 +637,7 @@ function closeSessionUI(showOverview = true) {
   els.session.classList.add('hidden');
   if (showOverview && !isFilesOpen()) els.overview.classList.remove('hidden');
   setMaximized(false);
+  applyForceLandscape();
   clearScreen();
   els.filesPanel.classList.add('hidden');
   els.uploadBar.classList.add('hidden');
@@ -735,6 +739,10 @@ function toViewCoords(clientX, clientY) {
   const size = session?.peer ? frameSize.get(session.peer.id) : null;
   if (!size || !size.width || !size.height || !rect.width || !rect.height) return null;
   if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+  if (isForcedLandscape()) {
+    // 会话顺时针旋转 90°：屏幕 x 对应画面 y（反向），屏幕 y 对应画面 x
+    return { x: Math.round((clientY - rect.top) / rect.height * size.width), y: Math.round((rect.right - clientX) / rect.width * size.height) };
+  }
   return { x: Math.round((clientX - rect.left) / rect.width * size.width), y: Math.round((clientY - rect.top) / rect.height * size.height) };
 }
 function moveIme(ev) {
@@ -816,7 +824,8 @@ function setViewZoom(next, anchorClientX, anchorClientY) {
   if (Math.abs(ns - prev) < 0.001) return;
   const r = st.getBoundingClientRect();
   const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-  const ax = (anchorClientX ?? cx) - cx, ay = (anchorClientY ?? cy) - cy;
+  let ax = (anchorClientX ?? cx) - cx, ay = (anchorClientY ?? cy) - cy;
+  if (isForcedLandscape()) { const t = ax; ax = ay; ay = -t; }
   // 缩放前锚点相对画面中心的偏移为 ax - ox；缩放后保持锚点不动：ox' = ax - (ax - ox) * (ns / prev)
   viewZoom.ox = ax - (ax - viewZoom.ox) * (ns / prev);
   viewZoom.oy = ay - (ay - viewZoom.oy) * (ns / prev);
@@ -858,11 +867,16 @@ els.stage.addEventListener('touchstart', ev => {
     }
   } else if (ev.touches.length === 2) {
     const t0 = ev.touches[0], t1 = ev.touches[1];
+    const r = els.stage.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const mxs = (t0.clientX + t1.clientX) / 2, mys = (t0.clientY + t1.clientY) / 2;
+    let mx0 = mxs - cx, my0 = mys - cy;
+    if (isForcedLandscape()) { const t = mx0; mx0 = my0; my0 = -t; }
     touchState = {
       mode: 'two', startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0,
-      twoY: (t0.clientY + t1.clientY) / 2, d0: touchDist(t0, t1), pinch: false,
+      twoY: isForcedLandscape() ? -mxs : mys, d0: touchDist(t0, t1), pinch: false,
       s0: viewZoom.s, ox0: viewZoom.ox, oy0: viewZoom.oy,
-      mx0: (t0.clientX + t1.clientX) / 2, my0: (t0.clientY + t1.clientY) / 2
+      mx0, my0
     };
   }
 }, { passive: false });
@@ -877,7 +891,8 @@ els.stage.addEventListener('touchmove', ev => {
       const now = Date.now();
       if (now - touchState.lastMove >= 16) {
         touchState.lastMove = now;
-        panViewZoom(t.clientX - touchState.lastX, t.clientY - touchState.lastY);
+        const dl = screenDeltaToLocal(t.clientX - touchState.lastX, t.clientY - touchState.lastY);
+        panViewZoom(dl.x, dl.y);
       }
       touchState.lastX = t.clientX; touchState.lastY = t.clientY;
       return;
@@ -899,16 +914,18 @@ els.stage.addEventListener('touchmove', ev => {
       const r = els.stage.getBoundingClientRect();
       const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
       const nextS = Math.min(VIEW_ZOOM_MAX, Math.max(VIEW_ZOOM_MIN, touchState.s0 * (d / touchState.d0)));
-      const w0x = (touchState.mx0 - cx - touchState.ox0) / touchState.s0;
-      const w0y = (touchState.my0 - cy - touchState.oy0) / touchState.s0;
+      let lx = mx - cx, ly = my - cy;
+      if (isForcedLandscape()) { const t = lx; lx = ly; ly = -t; }
+      const w0x = (touchState.mx0 - touchState.ox0) / touchState.s0;
+      const w0y = (touchState.my0 - touchState.oy0) / touchState.s0;
       viewZoom.s = nextS;
-      viewZoom.ox = (mx - cx) - w0x * nextS;
-      viewZoom.oy = (my - cy) - w0y * nextS;
+      viewZoom.ox = lx - w0x * nextS;
+      viewZoom.oy = ly - w0y * nextS;
       clampViewZoom();
       applyViewZoom();
       return;
     }
-    const y = my;
+    const y = isForcedLandscape() ? -mx : my;
     const dy = y - touchState.twoY;
     touchState.twoY = y;
     if (Math.abs(dy) > 1) sendInput({ action: 'wheel', deltaY: dy * 3, deltaX: 0 });
@@ -1009,9 +1026,47 @@ function lockLandscape(auto) {
   if (auto) toast('已铺满屏幕：把手机横过来即可横屏显示（当前浏览器不能自动锁定方向；「添加到主屏幕」后更沉浸）');
   return Promise.resolve(false);
 }
+// ---------- 强制横屏兜底（peer-v28）：竖屏时把会话旋转 90° 铺满整屏 ----------
+// 手机浏览器（微信内置 / iOS Safari / 拒绝方向锁的 Chrome）里 requestFullscreen + orientation.lock 常常失败，
+// 页面就还是竖着的、远端桌面很小。这里在竖屏且处于控制会话时用 CSS 把会话整体顺时针旋转 90°，
+// 用户把手机横过来就是正常的横屏全屏；屏幕本身转成横向（innerWidth > innerHeight）或退出会话时自动取消。
+let flSig = '';
+let flMuted = false; // 用户主动点「退出全屏」后本次会话不再强制旋转
+function isForcedLandscape() { return document.body.classList.contains('force-landscape'); }
+function applyForceLandscape() {
+  const s = els.session;
+  if (!s) return;
+  const on = isTouchClient() && !!session && !flMuted && !s.classList.contains('hidden') && document.body.classList.contains('in-session')
+    && window.innerHeight > window.innerWidth + 20;
+  const cur = document.body.classList.contains('force-landscape');
+  if (on) {
+    const w = window.innerWidth, h = window.innerHeight;
+    const sig = w + 'x' + h;
+    if (sig !== flSig) {
+      flSig = sig;
+      s.style.setProperty('--fl-w', w + 'px');
+      s.style.setProperty('--fl-h', h + 'px');
+    }
+  }
+  if (on === cur) { if (on) requestAnimationFrame(fitStage); return; }
+  document.body.classList.toggle('force-landscape', on);
+  if (!on) {
+    s.style.removeProperty('--fl-w');
+    s.style.removeProperty('--fl-h');
+    flSig = '';
+  }
+  try { resetViewZoom(); } catch {}
+  requestAnimationFrame(fitStage);
+  if (on) toast('已强制横屏显示：把手机横过来即可横屏全屏操作；双击 / 双指捏合放大，放大后单指拖动');
+}
+// 屏幕坐标位移 → 会话内容自身坐标位移（强制横屏时内容顺时针旋转了 90°）
+function screenDeltaToLocal(dx, dy) {
+  return isForcedLandscape() ? { x: dy, y: -dx } : { x: dx, y: dy };
+}
 // 进入手机会话时自动全屏并尝试锁定横屏（requestFullscreen 必须在用户点按的手势里触发）
 function enterMobileTheater(auto) {
   if (!isTouchClient() || !els.session || !session) return;
+  flMuted = false;
   const req = els.session.requestFullscreen || els.session.webkitRequestFullscreen;
   const cssFallback = () => { if (session) { cssMax = true; applyMaxState(true); requestAnimationFrame(fitStage); } };
   if (!document.fullscreenElement && req) {
@@ -1024,20 +1079,24 @@ function enterMobileTheater(auto) {
     // iOS Safari 等不支持元素全屏：同样用 CSS 占满（添加到主屏幕后可获得真全屏）
     cssFallback();
   }
-  // 方向锁定要等全屏生效后再调
-  setTimeout(() => lockLandscape(auto), 180);
+  // 方向锁定要等全屏生效后再调；随后强制横屏兜底（浏览器拒绝方向锁 / 不进全屏也能横屏显示）
+  setTimeout(() => { lockLandscape(auto); applyForceLandscape(); }, 180);
+  setTimeout(() => { if (session) applyForceLandscape(); }, 700);
 }
 function setMaximized(on) {
   if (!on) {
     cssMax = false;
     exitFullscreenAndUnlock();
+    if (isTouchClient() && session) flMuted = true; // 主动退出全屏：取消强制横屏，回到普通竖屏会话
     applyMaxState(false);
-  } else applyMaxState(true);
+    applyForceLandscape();
+  } else { flMuted = false; applyMaxState(true); }
 }
 async function toggleMaximized() {
   if (!session) return;
   if (document.fullscreenElement) { exitFullscreenAndUnlock(); return; }
   if (cssMax) { cssMax = false; applyMaxState(false); return; }
+  flMuted = false;
   try {
     const req = els.session.requestFullscreen || els.session.webkitRequestFullscreen;
     if (req) {
@@ -1048,6 +1107,7 @@ async function toggleMaximized() {
   } catch { /* 浏览器拒绝元素全屏：退化为 CSS 全屏（尤其 iOS Safari） */ }
   cssMax = true; applyMaxState(true);
   if (isTouchClient()) lockLandscape(false);
+  applyForceLandscape();
 }
 document.addEventListener('fullscreenchange', () => {
   if (document.fullscreenElement === els.session) { cssMax = true; applyMaxState(true); }
@@ -1055,6 +1115,7 @@ document.addEventListener('fullscreenchange', () => {
     cssMax = false; applyMaxState(false);
     try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch {}
   }
+  setTimeout(() => { if (session) applyForceLandscape(); }, 120);
 });
 els.fsExit.onclick = ev => { ev.stopPropagation(); setMaximized(false); };
 let lastPortrait = window.innerHeight >= window.innerWidth;
@@ -1062,9 +1123,10 @@ window.addEventListener('resize', () => {
   const portrait = window.innerHeight >= window.innerWidth;
   // 竖屏 ↔ 横屏切换：还原缩放，让整块远端桌面重新适应新方向
   if (portrait !== lastPortrait && session) { lastPortrait = portrait; try { resetViewZoom(); } catch {} }
+  applyForceLandscape();
   requestAnimationFrame(fitStage);
 });
-window.addEventListener('orientationchange', () => requestAnimationFrame(() => { try { resetViewZoom(); } catch {} fitStage(); }));
+window.addEventListener('orientationchange', () => requestAnimationFrame(() => { try { resetViewZoom(); } catch {} applyForceLandscape(); fitStage(); }));
 window.addEventListener('keydown', ev => {
   if (ev.key === 'F11' && session) { ev.preventDefault(); toggleMaximized(); }
   else if (ev.key === 'Escape' && cssMax && !document.fullscreenElement) setMaximized(false);

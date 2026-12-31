@@ -466,3 +466,25 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
 @media (orientation: landscape) {
   .client-mobile.in-session .touch-bar button { padding: 7px 10px; font-size: 12px; min-width: 40px; }
 }
+
+/* ---------- peer-v28：竖屏时强制横屏（浏览器拒绝全屏 / 不支持方向锁定时的兜底） ---------- */
+body.force-landscape { overflow: hidden; }
+body.force-landscape #session {
+  position: fixed; top: 0; left: 0; right: auto; bottom: auto;
+  width: var(--fl-h, 100vh); height: var(--fl-w, 100vw);
+  min-height: 0; max-height: none; max-width: none;
+  margin: 0; padding: 0; border-radius: 0;
+  background: #0b1220;
+  transform-origin: 0 0;
+  transform: translateX(var(--fl-w, 100vw)) rotate(90deg);
+  z-index: 60;
+  overflow: hidden;
+}
+body.force-landscape #session .session-bar,
+body.force-landscape #session .session-sub { display: none; }
+body.force-landscape #session .stage { border-radius: 0; padding: 0; }
+body.force-landscape #session .touch-bar {
+  flex: none;
+  padding: 4px 8px calc(4px + env(safe-area-inset-left)) 8px;
+}
+body.force-landscape #session .toast { bottom: 12px; }
