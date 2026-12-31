@@ -10,22 +10,34 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.join(__dirname, 'native', 'pointer-mac.c');
 // 文件名带版本后缀：助手源码升级后会自动重新编译，不会复用旧二进制
-// v4：Dock 调起区分自动隐藏/常驻、SkyLight 直接切桌面空间、原始键码注入、焦点是否输入框
+// v5：修复 C 源码与系统 typeText 符号冲突导致编译失败；Dock 调起区分自动隐藏/常驻、SkyLight 直接切桌面空间、原始键码注入、焦点是否输入框
 const BIN_CANDIDATES = [
-  path.join(__dirname, 'native', 'rf-pointer4'),
-  path.join(os.tmpdir(), `rf-pointer4-${process.arch}`)
+  path.join(__dirname, 'native', 'rf-pointer6'),
+  path.join(os.tmpdir(), `rf-pointer6-${process.arch}`)
+];
+// 上一代助手（v3）：新版编译/启动失败时回退，至少保留鼠标移动、文本注入与旧版 Dock 命令
+const LEGACY_BIN_CANDIDATES = [
+  path.join(__dirname, 'native', 'rf-pointer3'),
+  path.join(os.tmpdir(), `rf-pointer3-${process.arch}`)
 ];
 
 function isExecutable(p) {
   try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
 }
 
+function compileErrorText(err, stderr) {
+  if (err && err.code === 'ENOENT') return '找不到 cc 编译器（请执行 xcode-select --install）';
+  const lines = String(stderr || '').split('\n').map(s => s.trim()).filter(Boolean);
+  const errs = lines.filter(l => /error:/i.test(l));
+  const pick = (errs.length ? errs : lines).slice(0, 3).join(' | ');
+  return (pick || (err && err.message) || 'compile failed').slice(0, 400);
+}
+
 function compile(src, out) {
   return new Promise((resolve, reject) => {
     execFile('cc', ['-O2', '-o', out, src, '-framework', 'ApplicationServices', '-framework', 'CoreFoundation'], { timeout: 30000 }, (err, _stdout, stderr) => {
       if (err) {
-        const detail = String(stderr || err.message || '').trim().split('\n')[0];
-        reject(new Error(detail || 'compile failed'));
+        reject(new Error(compileErrorText(err, stderr)));
       } else {
         resolve(out);
       }
@@ -123,37 +135,55 @@ function spawnHelper(bin) {
 
 export async function createMacPointer({ log = () => {} } = {}) {
   if (process.platform !== 'darwin') return null;
+  let initError = '';
+  const spawnAndPing = async (bin) => {
+    let helper = null;
+    try { helper = spawnHelper(bin); } catch (err) { return { helper: null, error: err.message }; }
+    const ok = await helper.ping();
+    if (ok) return { helper, error: '' };
+    try { helper.close(); } catch {}
+    return { helper: null, error: '启动后无响应' };
+  };
+
   if (!fs.existsSync(SRC)) {
+    initError = '缺少 agent/native/pointer-mac.c';
     log('未找到 native/pointer-mac.c，跳过原生助手');
-    return null;
-  }
-
-  let bin = BIN_CANDIDATES.find(isExecutable);
-  if (!bin) {
-    let lastErr = null;
-    for (const out of BIN_CANDIDATES) {
-      try {
-        await compile(SRC, out);
-        try { fs.chmodSync(out, 0o755); } catch {}
-        bin = out;
-        log(`已编译原生鼠标助手 -> ${out}`);
-        break;
-      } catch (err) {
-        lastErr = err;
-      }
-    }
+  } else {
+    let bin = BIN_CANDIDATES.find(isExecutable);
     if (!bin) {
-      log(`编译原生鼠标助手失败: ${lastErr?.message || 'unknown'}`);
-      return null;
+      let lastErr = null;
+      for (const out of BIN_CANDIDATES) {
+        try {
+          await compile(SRC, out);
+          try { fs.chmodSync(out, 0o755); } catch {}
+          bin = out;
+          log(`已编译原生鼠标助手 -> ${out}`);
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!bin) initError = `编译失败：${lastErr?.message || 'unknown'}`;
+    }
+    if (bin) {
+      const res = await spawnAndPing(bin);
+      if (res.helper) { res.helper.legacy = false; res.helper.initError = ''; return res.helper; }
+      log(`原生鼠标助手${res.error}`);
+      initError = `${initError ? initError + '；' : ''}${res.error}`;
     }
   }
 
-  const helper = spawnHelper(bin);
-  const ok = await helper.ping();
-  if (!ok) {
-    log('原生鼠标助手启动后无响应');
-    helper.close();
-    return null;
+  // 新版助手不可用：回退到上一代 rf-pointer3（若本机已有），避免连鼠标移动 / Dock 都跟着失效
+  const legacyBin = LEGACY_BIN_CANDIDATES.find(isExecutable);
+  if (legacyBin) {
+    const res = await spawnAndPing(legacyBin);
+    if (res.helper) {
+      res.helper.legacy = true;
+      res.helper.initError = initError || '未知原因';
+      log(`新版原生助手不可用（${res.helper.initError}），已回退到旧版 ${path.basename(legacyBin)}`);
+      return res.helper;
+    }
   }
-  return helper;
+  log(`原生鼠标助手不可用：${initError || '未知原因'}`);
+  return null;
 }

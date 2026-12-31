@@ -76,7 +76,8 @@ static size_t b64decode(const char *in, unsigned char *out) {
 }
 
 // 以 Unicode 字符串事件注入文本，不依赖输入法，中文可直接输入
-static void typeText(const unsigned char *bytes, size_t len) {
+// 注意：不能叫 typeText —— macOS 系统头文件里已有同名函数（typeText），会编译报 redefinition
+static void rfTypeText(const unsigned char *bytes, size_t len) {
   if (len == 0) return;
   CFStringRef s = CFStringCreateWithBytes(kCFAllocatorDefault, bytes, (CFIndex)len, kCFStringEncodingUTF8, false);
   if (!s) return;
@@ -228,7 +229,8 @@ static int rfSwitchSpaceApi(int right) {
   if (!sl) return -1;
   typedef int (*rf_main_conn_t)(void);
   typedef CFArrayRef (*rf_copy_spaces_t)(int);
-  typedef int (*rf_set_space_t)(int, CFStringRef, uint64_t);
+  // CGS/SLSManagedDisplaySetCurrentSpace 实际返回 void（没有错误码可看），切完要重新读一次当前空间确认
+  typedef void (*rf_set_space_t)(int, CFStringRef, uint64_t);
   // 符号名在不同 macOS 版本里可能是 SLS*（SkyLight 新前缀）也可能是 CGS*（老前缀），两种都试
   rf_main_conn_t cgsMain = (rf_main_conn_t)(dlsym(sl, "SLSMainConnectionID") ? dlsym(sl, "SLSMainConnectionID") : dlsym(sl, "CGSMainConnectionID"));
   rf_copy_spaces_t cgsCopy = (rf_copy_spaces_t)(dlsym(sl, "SLSCopyManagedDisplaySpaces") ? dlsym(sl, "SLSCopyManagedDisplaySpaces") : dlsym(sl, "CGSCopyManagedDisplaySpaces"));
@@ -286,13 +288,38 @@ static int rfSwitchSpaceApi(int right) {
     CFNumberRef tidRef = tsp ? (CFNumberRef)CFDictionaryGetValue(tsp, CFSTR("id64")) : NULL;
     int64_t tid = 0;
     if (!tidRef || !CFNumberGetValue(tidRef, kCFNumberSInt64Type, &tid)) { result = -1; break; }
-    int rc = -1;
+    int called = 0;
     if (uuidBuf[0]) {
       CFStringRef us2 = CFStringCreateWithCString(NULL, uuidBuf, kCFStringEncodingUTF8);
-      if (us2) { rc = cgsSet(cid, us2, (uint64_t)tid); CFRelease(us2); }
+      if (us2) { cgsSet(cid, us2, (uint64_t)tid); called = 1; CFRelease(us2); }
     }
-    if (rc != 0 && ident) rc = cgsSet(cid, ident, (uint64_t)tid);
-    result = (rc == 0) ? 1 : -1;
+    if (!called && ident) { cgsSet(cid, ident, (uint64_t)tid); called = 1; }
+    result = -1;
+    if (called) {
+      // 读回当前空间 id，确认真的切到了目标空间（前两次没变就等一会再读）
+      for (int attempt = 0; attempt < 3 && result != 1; attempt++) {
+        if (attempt) usleep(90000);
+        CFArrayRef now = cgsCopy(cid);
+        if (!now) break;
+        CFIndex n2 = CFArrayGetCount(now);
+        for (CFIndex k = 0; k < n2; k++) {
+          CFDictionaryRef d2 = (CFDictionaryRef)CFArrayGetValueAtIndex(now, k);
+          if (!d2 || CFGetTypeID(d2) != CFDictionaryGetTypeID()) continue;
+          CFStringRef id2 = (CFStringRef)CFDictionaryGetValue(d2, CFSTR("Display Identifier"));
+          if (!id2 || CFGetTypeID(id2) != CFStringGetTypeID()) continue;
+          char b2[128] = {0};
+          CFStringGetCString(id2, b2, sizeof(b2), kCFStringEncodingUTF8);
+          int same = (uuidBuf[0] && strcmp(b2, uuidBuf) == 0) || (ident && CFEqual(id2, ident));
+          if (!same) continue;
+          CFDictionaryRef cur2 = (CFDictionaryRef)CFDictionaryGetValue(d2, CFSTR("Current Space"));
+          CFNumberRef cn2 = cur2 ? (CFNumberRef)CFDictionaryGetValue(cur2, CFSTR("id64")) : NULL;
+          int64_t nowId = 0;
+          if (cn2 && CFNumberGetValue(cn2, kCFNumberSInt64Type, &nowId) && nowId == tid) result = 1;
+          break;
+        }
+        CFRelease(now);
+      }
+    }
     break;
   }
   CFRelease(displays);
@@ -422,7 +449,7 @@ int main(void) {
       unsigned char *decoded = (unsigned char *)malloc(plen * 3 / 4 + 8);
       if (!decoded) { puts("err"); continue; }
       size_t dlen = b64decode(payload, decoded);
-      typeText(decoded, dlen);
+      rfTypeText(decoded, dlen);
       free(decoded);
       puts("ok");
     } else if (cmd == 'Q' || cmd == 'q') {

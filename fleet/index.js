@@ -34,7 +34,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v32';
+const VERSION = 'peer-v35';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -514,13 +514,23 @@ function applyRenderConfig(msg) {
 }
 
 // ---------- 键鼠注入 ----------
-const pointerReady = createMacPointer({ log: m => log('pointer:', m) })
+let pointerLastLog = '';
+const pointerReady = createMacPointer({ log: m => { pointerLastLog = String(m); log('pointer:', m); } })
   .then(p => p)
-  .catch(err => { console.error('[fleet] pointer init:', err.message); return null; });
+  .catch(err => { pointerLastLog = '初始化异常：' + err.message; console.error('[fleet] pointer init:', err.message); return null; });
 pointerReady.then(p => {
-  if (p) log('鼠标移动后端: CGWarp 原生助手');
+  if (p && !p.legacy) log('鼠标移动后端: CGWarp 原生助手');
+  else if (p && p.legacy) log('鼠标移动后端: CGWarp 旧版助手（回退）');
   else if (process.platform === 'darwin') log('鼠标移动后端: nut-js（若鼠标无法移动，请执行 xcode-select --install 后重启）');
 });
+// 原生助手不可用 / 回退的原因（展示在控制端 toast 里，方便定位编译或安装问题）
+async function macPointerIssue() {
+  if (process.platform !== 'darwin') return '';
+  const h = await pointerReady;
+  if (!h) return pointerLastLog || '原生鼠标助手不可用';
+  if (h.legacy) return `新版助手不可用，已回退旧版（${h.initError || '未知原因'}）`;
+  return '';
+}
 // ---------- macOS 专属：调起 Dock / 左右切换桌面空间（peer-v30 起；v32 改为直接切空间 + 结果回执 + 光标） ----------
 let lastAutoDockAt = 0;
 function wakeMacActionFrames() {
@@ -543,6 +553,12 @@ async function macHelper() {
 async function macShowDock(index, x) {
   const helper = await macHelper();
   if (!helper || typeof helper.dock !== 'function') return null;
+  if (helper.legacy) {
+    // 旧版助手只认识「把指针移到 Dock」，无法区分自动隐藏 / 常驻；返回 'legacy' 让调用方如实提示
+    const ok = await helper.dock(index | 0, x === undefined ? null : x);
+    if (ok) wakeMacActionFrames();
+    return ok ? 'legacy' : null;
+  }
   const r = await helper.dock(index | 0, x === undefined ? null : x);
   if (r) wakeMacActionFrames();
   return r;
@@ -578,7 +594,7 @@ async function macKeyPress(code, down) {
   const vk = MAC_VK[code];
   if (vk === undefined) return false;
   const helper = await macHelper();
-  if (!helper || typeof helper.key !== 'function') return false;
+  if (!helper || helper.legacy || typeof helper.key !== 'function') return false;
   return await helper.key(down, vk, macModifierFlags());
 }
 async function macSwitchSpace(dir, conn) {
@@ -586,7 +602,7 @@ async function macSwitchSpace(dir, conn) {
   const d = dir === 'left' ? 'left' : 'right';
   const side = d === 'right' ? '右边' : '左边';
   const helper = await macHelper();
-  if (helper && typeof helper.spaceApi === 'function') {
+  if (helper && !helper.legacy && typeof helper.spaceApi === 'function') {
     const r = await helper.spaceApi(d);
     if (r === 'ok') {
       wakeMacActionFrames();
@@ -604,7 +620,7 @@ async function macSwitchSpace(dir, conn) {
     // 私有 API 不可用：回退到模拟 Control+←/→（需系统「调度中心」快捷键开启）
   }
   const arrowVk = d === 'right' ? 0x7C : 0x7B;
-  if (helper && typeof helper.key === 'function') {
+  if (helper && !helper.legacy && typeof helper.key === 'function') {
     await helper.key(true, 0x3B, 2);      // Control 按下
     await helper.key(true, arrowVk, 2);   // → / ← 按下（带 Control 标志）
     await helper.key(false, arrowVk, 2);
@@ -619,7 +635,8 @@ async function macSwitchSpace(dir, conn) {
       await keyboard.pressKey(ctrl); await keyboard.pressKey(arrow);
       await keyboard.releaseKey(arrow); await keyboard.releaseKey(ctrl);
       wakeMacActionFrames();
-      notifyController(conn, `已模拟 Control+${d === 'right' ? '→' : '←'} 切到${side}的桌面空间（若没反应请在 Mac「系统设置 → 键盘 → 键盘快捷键 → 调度中心」开启）`);
+      const issue = await macPointerIssue();
+      notifyController(conn, `已模拟 Control+${d === 'right' ? '→' : '←'} 切到${side}的桌面空间（若没反应请在 Mac「系统设置 → 键盘 → 键盘快捷键 → 调度中心」开启）` + (issue ? `；${issue}` : ''));
       return true;
     }
   } catch {}
@@ -939,7 +956,8 @@ async function applyInput(ev, conn) {
     const r = await macShowDock(index);
     if (r === 'auto') notifyController(conn, '已调出 Mac 的 Dock（鼠标已停在 Dock 上，直接点图标即可）');
     else if (r === 'always') notifyController(conn, 'Mac 的 Dock 是常驻显示，已把鼠标移到 Dock 上（画面中可见指针），直接点图标即可');
-    else if (process.platform === 'darwin') notifyController(conn, '调出 Dock 失败：被控 Mac 的原生鼠标助手不可用（请确认已安装 Xcode Command Line Tools 后重启 Remote Fleet）', true);
+    else if (r === 'legacy') notifyController(conn, '已把鼠标移到 Dock（新版原生助手暂不可用，已回退旧版：' + ((await macPointerIssue()) || '未知原因') + '）', true);
+    else if (process.platform === 'darwin') notifyController(conn, '调出 Dock 失败：' + ((await macPointerIssue()) || '被控 Mac 的原生鼠标助手不可用（请确认已安装 Xcode Command Line Tools 后重启 Remote Fleet）'), true);
     return;
   }
   if (ev.action === 'space') { await macSwitchSpace(ev.dir, conn); return; }
