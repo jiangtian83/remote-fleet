@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v24'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v25'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -30,7 +30,7 @@ const els = {
   mobileRotateBtn: $('mobileRotateBtn'), mobileKickBtn: $('mobileKickBtn'), mobileUrls: $('mobileUrls'),
   phoneToggleBtn: $('phoneToggleBtn'), phoneState: $('phoneState'), phoneBody: $('phoneBody'), phoneCode: $('phoneCode'),
   phoneRotateBtn: $('phoneRotateBtn'), phoneUrls: $('phoneUrls'), phoneList: $('phoneList'),
-  clipChkLabel: $('clipChkLabel'), touchBar: $('touchBar'), tkRight: $('tkRight'),
+  clipChkLabel: $('clipChkLabel'), touchBar: $('touchBar'), tkRight: $('tkRight'), tkZoom: $('tkZoom'),
   codeModalTitle: $('codeModalTitle'), codeModalDesc: $('codeModalDesc'),
   filesView: $('filesView'), fileShareChk: $('fileShareChk'), filesRefresh: $('filesRefresh'),
   fileDevices: $('fileDevices'), myDiskList: $('myDiskList'),
@@ -530,6 +530,7 @@ function showSessionLocal(peer, status) {
   els.filesView.classList.add('hidden');
   els.tabFiles.classList.remove('active');
   els.tabDevices.classList.add('active');
+  document.body.classList.add('in-session');
   renderSession(session);
 }
 function renderSession(m) {
@@ -538,10 +539,11 @@ function renderSession(m) {
   session = { ...(isNewPeer ? {} : session), ...m };
   if (m.peer) session.peer = m.peer;
   if (isNewPeer) { frameSize.delete(m.peer.id); clearScreen(); }
-  if (isFilesOpen()) { els.session.classList.add('hidden'); }
+  if (isFilesOpen()) { els.session.classList.add('hidden'); document.body.classList.remove('in-session'); }
   else {
     els.session.classList.remove('hidden');
     els.overview.classList.add('hidden');
+    document.body.classList.add('in-session');
   }
   const p = session.peer || {};
   els.sessionTitle.textContent = p.name || '设备';
@@ -616,6 +618,8 @@ function updateStatsText(st, rtt) {
 }
 function closeSessionUI(showOverview = true) {
   session = null;
+  document.body.classList.remove('in-session');
+  try { resetViewZoom(); } catch {}
   resetTouchBar();
   if (els.touchBar) els.touchBar.classList.add('hidden');
   pendingPeer = null;
@@ -687,6 +691,7 @@ async function pumpSessionFrame() {
 }
 function clearScreen() {
   sessionFrame = null;
+  try { resetViewZoom(); } catch {}
   const cv = els.screen;
   cv.style.width = ''; cv.style.height = '';
   if (cv.width && cv.height) { try { cv.getContext('2d').clearRect(0, 0, cv.width, cv.height); } catch {} }
@@ -705,10 +710,13 @@ function fitStage() {
   if (!availW || !availH) return;
   const ratio = size.width / size.height;
   const zoomed = els.session.classList.contains('maximized');
-  const fraction = zoomed ? 1 : 0.8;
+  // 触屏设备（手机）竖屏下画面本来就小，直接铺满可用宽度，再用缩放 / 拖动看细节
+  const touch = document.body.classList.contains('has-touch');
+  const fraction = zoomed ? 1 : touch ? 1 : 0.8;
   const w = Math.min(availW * fraction, availH * fraction * ratio);
   cv.style.width = Math.round(w) + 'px';
   cv.style.height = Math.round(w / ratio) + 'px';
+  try { clampViewZoom(); applyViewZoom(); } catch {}
 }
 
 // ---------- 输入转发 ----------
@@ -768,27 +776,108 @@ els.stage.addEventListener('drop', ev => {
   if (file) startUpload(file);
 });
 
-// 移动端：单指移动/点按，双指滚动，点按唤起输入法
+// ---------- 画面缩放 / 平移（手机端：双指捏合、双击、触屏栏「缩放」按钮） ----------
+// 手机竖屏把 1920×1080 的远端桌面缩得极小，需要放大后拖动画面才能看清并操作其他区域。
+// 只改 canvas 的 CSS transform，坐标换算 toViewCoords() 用 getBoundingClientRect() 自动适配。
+const viewZoom = { s: 1, ox: 0, oy: 0 };
+const VIEW_ZOOM_MIN = 1, VIEW_ZOOM_MAX = 6;
+function applyViewZoom() {
+  const cv = els.screen;
+  if (!cv) return;
+  if (viewZoom.s <= 1.001) {
+    viewZoom.s = 1; viewZoom.ox = 0; viewZoom.oy = 0;
+    cv.style.transform = ''; cv.style.transformOrigin = ''; cv.style.willChange = '';
+  } else {
+    cv.style.transformOrigin = '50% 50%';
+    cv.style.willChange = 'transform';
+    cv.style.transform = `translate(${viewZoom.ox.toFixed(1)}px, ${viewZoom.oy.toFixed(1)}px) scale(${viewZoom.s.toFixed(3)})`;
+  }
+  updateZoomLabel();
+}
+function clampViewZoom() {
+  const st = els.stage, cv = els.screen;
+  if (!st || !cv) return;
+  viewZoom.s = Math.min(VIEW_ZOOM_MAX, Math.max(VIEW_ZOOM_MIN, viewZoom.s));
+  if (viewZoom.s <= 1.001) { viewZoom.s = 1; viewZoom.ox = 0; viewZoom.oy = 0; return; }
+  const w = cv.clientWidth * viewZoom.s, h = cv.clientHeight * viewZoom.s;
+  const maxX = Math.max(0, (w - st.clientWidth) / 2), maxY = Math.max(0, (h - st.clientHeight) / 2);
+  viewZoom.ox = Math.min(maxX, Math.max(-maxX, viewZoom.ox));
+  viewZoom.oy = Math.min(maxY, Math.max(-maxY, viewZoom.oy));
+}
+function setViewZoom(next, anchorClientX, anchorClientY) {
+  const st = els.stage, cv = els.screen;
+  if (!st || !cv) return;
+  const prev = viewZoom.s;
+  const ns = Math.min(VIEW_ZOOM_MAX, Math.max(VIEW_ZOOM_MIN, next));
+  if (Math.abs(ns - prev) < 0.001) return;
+  const r = st.getBoundingClientRect();
+  const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+  const ax = (anchorClientX ?? cx) - cx, ay = (anchorClientY ?? cy) - cy;
+  // 缩放前锚点相对画面中心的偏移为 ax - ox；缩放后保持锚点不动：ox' = ax - (ax - ox) * (ns / prev)
+  viewZoom.ox = ax - (ax - viewZoom.ox) * (ns / prev);
+  viewZoom.oy = ay - (ay - viewZoom.oy) * (ns / prev);
+  viewZoom.s = ns;
+  clampViewZoom();
+  applyViewZoom();
+}
+function panViewZoom(dx, dy) {
+  if (viewZoom.s <= 1.001) return;
+  viewZoom.ox += dx; viewZoom.oy += dy;
+  clampViewZoom();
+  applyViewZoom();
+}
+function resetViewZoom() {
+  if (viewZoom.s === 1 && !viewZoom.ox && !viewZoom.oy) return;
+  viewZoom.s = 1; viewZoom.ox = 0; viewZoom.oy = 0;
+  applyViewZoom();
+}
+function updateZoomLabel() {
+  const b = els.tkZoom || (els.touchBar && els.touchBar.querySelector('button[data-tk="zoom"]'));
+  if (b) b.textContent = viewZoom.s > 1.001 ? `缩放 ${viewZoom.s.toFixed(1)}×` : '缩放 1×';
+}
+
+// 移动端：单指移动/点按（放大后单指拖动平移画面）；双指捏合缩放 / 双指上下滑动滚动；双击放大或还原；点按唤起输入法
 let touchState = { mode: null, startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0, twoY: 0 };
+let lastTapAt = 0, lastTapX = 0, lastTapY = 0;
+function touchDist(a, b) { return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); }
 els.stage.addEventListener('touchstart', ev => {
   if (!isControllable()) return;
   ev.preventDefault();
   if (ev.touches.length === 1) {
     const t = ev.touches[0];
-    touchState = { mode: 'single', startX: t.clientX, startY: t.clientY, startT: Date.now(), moved: false, lastMove: 0, twoY: 0 };
-    const p = toViewCoords(t.clientX, t.clientY);
-    if (p) sendInput({ action: 'move', ...p });
-    focusIme();
+    const panning = viewZoom.s > 1.02;
+    touchState = { mode: panning ? 'pan' : 'single', startX: t.clientX, startY: t.clientY, startT: Date.now(), moved: false, lastMove: 0, twoY: 0, lastX: t.clientX, lastY: t.clientY };
+    if (!panning) {
+      const p = toViewCoords(t.clientX, t.clientY);
+      if (p) sendInput({ action: 'move', ...p });
+      focusIme();
+    }
   } else if (ev.touches.length === 2) {
-    touchState = { mode: 'scroll', startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0, twoY: (ev.touches[0].clientY + ev.touches[1].clientY) / 2 };
+    const t0 = ev.touches[0], t1 = ev.touches[1];
+    touchState = {
+      mode: 'two', startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0,
+      twoY: (t0.clientY + t1.clientY) / 2, d0: touchDist(t0, t1), pinch: false,
+      s0: viewZoom.s, ox0: viewZoom.ox, oy0: viewZoom.oy,
+      mx0: (t0.clientX + t1.clientX) / 2, my0: (t0.clientY + t1.clientY) / 2
+    };
   }
 }, { passive: false });
 els.stage.addEventListener('touchmove', ev => {
   if (!isControllable()) return;
   ev.preventDefault();
-  if (ev.touches.length === 1 && touchState.mode === 'single') {
+  if (ev.touches.length === 1 && (touchState.mode === 'single' || touchState.mode === 'pan')) {
     const t = ev.touches[0];
     if (Math.hypot(t.clientX - touchState.startX, t.clientY - touchState.startY) > 8) touchState.moved = true;
+    if (touchState.mode === 'pan') {
+      // 放大后：单指拖动平移画面，不再移动远端鼠标
+      const now = Date.now();
+      if (now - touchState.lastMove >= 16) {
+        touchState.lastMove = now;
+        panViewZoom(t.clientX - touchState.lastX, t.clientY - touchState.lastY);
+      }
+      touchState.lastX = t.clientX; touchState.lastY = t.clientY;
+      return;
+    }
     const now = Date.now();
     if (now - touchState.lastMove >= 30) {
       touchState.lastMove = now;
@@ -796,8 +885,26 @@ els.stage.addEventListener('touchmove', ev => {
       if (p) sendInput({ action: 'move', ...p });
     }
   } else if (ev.touches.length === 2) {
-    touchState.mode = 'scroll';
-    const y = (ev.touches[0].clientY + ev.touches[1].clientY) / 2;
+    if (touchState.mode !== 'two') return;
+    const t0 = ev.touches[0], t1 = ev.touches[1];
+    const d = touchDist(t0, t1);
+    const mx = (t0.clientX + t1.clientX) / 2, my = (t0.clientY + t1.clientY) / 2;
+    if (!touchState.pinch && touchState.d0 > 0 && Math.abs(d - touchState.d0) > 14) touchState.pinch = true;
+    if (touchState.pinch) {
+      // 以双指中点为锚缩放（同时跟随双指移动平移）
+      const r = els.stage.getBoundingClientRect();
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      const nextS = Math.min(VIEW_ZOOM_MAX, Math.max(VIEW_ZOOM_MIN, touchState.s0 * (d / touchState.d0)));
+      const w0x = (touchState.mx0 - cx - touchState.ox0) / touchState.s0;
+      const w0y = (touchState.my0 - cy - touchState.oy0) / touchState.s0;
+      viewZoom.s = nextS;
+      viewZoom.ox = (mx - cx) - w0x * nextS;
+      viewZoom.oy = (my - cy) - w0y * nextS;
+      clampViewZoom();
+      applyViewZoom();
+      return;
+    }
+    const y = my;
     const dy = y - touchState.twoY;
     touchState.twoY = y;
     if (Math.abs(dy) > 1) sendInput({ action: 'wheel', deltaY: dy * 3, deltaX: 0 });
@@ -806,14 +913,24 @@ els.stage.addEventListener('touchmove', ev => {
 els.stage.addEventListener('touchend', ev => {
   if (!isControllable()) return;
   ev.preventDefault();
-  if (touchState.mode === 'single' && !touchState.moved && Date.now() - touchState.startT < 350) {
+  if ((touchState.mode === 'single' || touchState.mode === 'pan') && !touchState.moved && Date.now() - touchState.startT < 350) {
     const p = toViewCoords(touchState.startX, touchState.startY);
+    const now = Date.now();
+    const isDouble = now - lastTapAt < 320 && Math.hypot(touchState.startX - lastTapX, touchState.startY - lastTapY) < 40;
     if (p) {
-      sendInput({ action: 'move', ...p });
-      sendTapButton(touchBtnMode);
-      if (touchBtnMode === 'right') { touchBtnMode = 'left'; if (els.tkRight) els.tkRight.classList.remove('active'); }
+      if (isDouble) {
+        // 双击：未放大时以双击点为中心放大 2.4 倍；已放大时还原为适应屏幕
+        lastTapAt = 0;
+        if (viewZoom.s > 1.02) { resetViewZoom(); toast('画面已还原为适应屏幕'); }
+        else { setViewZoom(3, touchState.startX, touchState.startY); toast('画面已放大 3×：单指拖动查看其他区域，双击或点「缩放」还原'); }
+      } else {
+        sendInput({ action: 'move', ...p });
+        sendTapButton(touchBtnMode);
+        if (touchBtnMode === 'right') { touchBtnMode = 'left'; if (els.tkRight) els.tkRight.classList.remove('active'); }
+        lastTapAt = now; lastTapX = touchState.startX; lastTapY = touchState.startY;
+        focusIme();
+      }
     }
-    focusIme();
   }
   if (ev.touches.length === 0) touchState.mode = null;
 }, { passive: false });
@@ -1513,7 +1630,7 @@ function renderMobileBox() {
   const sig = JSON.stringify(urls.map(u => [u.ip, u.url, mobileInfo.port]));
   if (renderMobileBox._sig === sig) return;
   renderMobileBox._sig = sig;
-  if (!urls.length) { els.mobileUrls.innerHTML = '<div class="phone-tip">未检测到局域网地址：请先连接 Wi-Fi / 有线网络（外网请用 Tailscale 等组网后重新打开本面板）。</div>'; return; }
+  if (!urls.length) { els.mobileUrls.innerHTML = '<div class="phone-tip">未检测到可用地址：请先连接 Wi-Fi / 有线网络；外网请先在「设置 → 手动添加设备 / 中继」接入中继（新版中继会自动出现中继二维码）。</div>'; return; }
   els.mobileUrls.innerHTML = urls.map(u => `<div class="phone-qr"><div class="qr-box">${u.qr}</div><div class="qr-info"><b>${escapeHtml(u.ip)}</b><small>${escapeHtml(u.name || '')}</small><small>${escapeHtml(u.plain || '')}</small></div></div>`).join('');
 }
 async function refreshMobileInfo() {
@@ -1536,7 +1653,7 @@ function renderPhoneBox() {
   renderPhoneBox._sig = sig;
   els.phoneUrls.innerHTML = urls.length
     ? urls.map(u => `<div class="phone-qr"><div class="qr-box">${u.qr}</div><div class="qr-info"><b>${escapeHtml(u.addr)}</b><small>${escapeHtml(u.name || '')}</small><small>手机 App 填写此地址 + 配对码</small></div></div>`).join('')
-    : '<div class="phone-tip">未检测到局域网地址：请先连接 Wi-Fi / 有线网络。</div>';
+    : '<div class="phone-tip">未检测到可用地址：请先连接 Wi-Fi / 有线网络；外网请先在「设置 → 手动添加设备 / 中继」接入中继。</div>';
   const paired = phoneInfo.paired || [];
   els.phoneList.innerHTML = paired.length
     ? paired.map(p => `<div class="m-item"><span class="m-info"><span class="mtag ${p.online ? 'relay' : 'off'}">${p.online ? '在线' : '离线'}</span><b>${escapeHtml(p.name || 'Android 手机')}</b></span><button class="mini" data-remove="${escapeHtml(p.id)}">移除</button></div>`).join('')
@@ -1557,7 +1674,7 @@ async function refreshPhoneInfo() {
 if (els.mobileToggleBtn) {
   els.mobileToggleBtn.onclick = async () => {
     const want = !(mobileInfo && mobileInfo.enabled);
-    if (want && !confirm('开启手机接入？\n\n开启后，同一局域网（或已组网）里拿到访问码/二维码的手机浏览器可以操作本机控制台（包括控制其他电脑）。不用时请及时关闭。')) return;
+    if (want && !confirm('开启手机接入？\n\n开启后，同一局域网或经中继拿到访问码/二维码的手机浏览器可以操作本机控制台（包括控制其他电脑）。不用时请及时关闭。')) return;
     els.mobileToggleBtn.disabled = true;
     const r = await postJson('/api/mobile', { enabled: want });
     els.mobileToggleBtn.disabled = false;
@@ -1636,7 +1753,16 @@ if (els.touchBar) {
     const btn = ev.target.closest('button[data-tk]');
     if (!btn) return;
     const tk = btn.dataset.tk;
-    if (tk === 'leave') { resetTouchBar(); exitSession(); return; }
+    if (tk === 'leave') { resetTouchBar(); resetViewZoom(); exitSession(); return; }
+    if (tk === 'zoom') {
+      // 循环切换缩放档位：适应 → 1.8× → 2.6× → 3.4× → 适应（放大后单指拖动画面）
+      const levels = [1, 2, 3, 4];
+      const next = levels.find(v => v > viewZoom.s + 0.05) ?? 1;
+      setViewZoom(next);
+      if (next === 1) { resetViewZoom(); toast('画面已还原为适应屏幕'); }
+      else toast(next >= 3 ? `已放大 ${next}×：单指拖动画面，双击或再点「缩放」还原` : `已放大 ${next}×：单指拖动画面`);
+      return;
+    }
     if (tk === 'keyboard') { focusIme(); toast('已唤起输入法，可直接打字（回车 / 退格 / Esc 用上方按钮）'); return; }
     if (tk === 'max') { toggleMaximized(); return; }
     if (tk === 'right') {

@@ -37,6 +37,8 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private val prefs by lazy { getSharedPreferences(PhoneService.PREFS, MODE_PRIVATE) }
+    private var linkCode = ""
+    private fun linkCodeForStart(): String = linkCode // 链接里的配对码（startFlow 时解析，onActivityResult 里取用）
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,12 +53,12 @@ class MainActivity : AppCompatActivity() {
             textSize = 22f
         })
         root.addView(TextView(this).apply {
-            text = "先在电脑上打开 Remote Fleet 控制台 →「设置 → 手机被控端（电脑操控 Android 手机）」，点开启后查看「地址」和「配对码」，填到下面再点开始。\n\n手机需要允许屏幕录制才能被看到画面；要允许电脑点击和打字，还需要开启无障碍服务。"
+            text = "先在电脑上打开 Remote Fleet 控制台 →「设置 → 手机被控端（电脑操控 Android 手机）」，点开启后查看「地址」和「配对码」，填到下面再点开始。\n\n同一 Wi-Fi 用局域网地址；外网用「中继 · 名字」地址（如 1.2.3.4:17610/d/xxxx），也可以直接把面板上的 rfphone:// 二维码内容整段粘贴到地址栏，配对码会自动拆出来。\n\n手机需要允许屏幕录制才能被看到画面；要允许电脑点击和打字，还需要开启无障碍服务。"
             textSize = 14f
             setPadding(0, px(10), 0, px(16))
         })
         etAddr = EditText(this).apply {
-            hint = "电脑地址（如 192.168.1.5:17650）"
+            hint = "电脑地址（如 192.168.1.5:17650 或 中继地址 1.2.3.4:17610/d/<设备号>，也可直接粘贴 rfphone:// 链接）"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setSingleLine()
             setText(prefs.getString("addr", ""))
@@ -126,12 +128,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 解析用户填写的地址，返回「规范化地址 to 链接里的配对码（没有则 null）」。
+     * 支持三种写法：
+     *   192.168.1.5:17650                        局域网直连
+     *   106.15.49.171:17610/d/<电脑设备号>        经中继（电脑控制台「中继 · 名字」卡片上显示的地址）
+     *   rfphone://host:port?code=123456&dev=<设备号>  电脑面板上的完整二维码链接（自动拆出地址与配对码）
+     */
+    private fun normalizeTarget(raw: String): Pair<String, String?> {
+        var s = raw.trim()
+        var code: String? = null
+        if (s.startsWith("rfphone://")) {
+            val u = android.net.Uri.parse(s)
+            val host = u.host ?: ""
+            val port = if (u.port > 0) u.port else 17650
+            val dev = u.getQueryParameter("dev")
+            val c = u.getQueryParameter("code")
+            if (c != null && Regex("^\\d{6}$").matches(c)) code = c
+            s = if (!dev.isNullOrBlank()) "$host:$port/d/$dev" else "$host:$port"
+        }
+        return s to code
+    }
+
     private fun startFlow() {
-        val addr = etAddr.text.toString().trim()
-        val code = etCode.text.toString().trim()
+        val (addr, parsedCode) = normalizeTarget(etAddr.text.toString())
+        val typedCode = etCode.text.toString().trim()
+        val code = if (typedCode.isNotEmpty()) typedCode else (parsedCode ?: "")
         val hasToken = !prefs.getString("token_$addr", "").isNullOrEmpty()
-        if (!Regex("^[A-Za-z0-9_.\\-]+:\\d{1,5}$").matches(addr)) {
-            Toast.makeText(this, "请填写「电脑地址:端口」，例如 192.168.1.5:17650", Toast.LENGTH_LONG).show()
+        if (!Regex("^[A-Za-z0-9_.\\-]+:\\d{1,5}(/d/[A-Za-z0-9_-]{6,64})?$").matches(addr)) {
+            Toast.makeText(this, "请填写「电脑地址:端口」（如 192.168.1.5:17650）或中继地址「地址:端口/d/设备号」，也可以粘贴 rfphone:// 链接", Toast.LENGTH_LONG).show()
             return
         }
         if (!Regex("^\\d{6}$").matches(code) && !(code.isEmpty() && hasToken)) {
@@ -141,6 +166,9 @@ class MainActivity : AppCompatActivity() {
         if (!FleetAccessibilityService.isEnabled(this)) {
             Toast.makeText(this, "提示：无障碍服务未开启，电脑端只能看画面、不能点击/输入。请先点「开启无障碍服务」", Toast.LENGTH_LONG).show()
         }
+        linkCode = code
+        etAddr.setText(addr)
+        etCode.setText(code)
         prefs.edit().putString("addr", addr).putString("code", code).apply()
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         @Suppress("DEPRECATION")
@@ -158,7 +186,7 @@ class MainActivity : AppCompatActivity() {
         val i = Intent(this, PhoneService::class.java).apply {
             action = PhoneService.ACTION_START
             putExtra(PhoneService.EXTRA_ADDR, etAddr.text.toString().trim())
-            putExtra(PhoneService.EXTRA_CODE, etCode.text.toString().trim())
+            putExtra(PhoneService.EXTRA_CODE, (etCode.text.toString().trim().ifEmpty { linkCodeForStart() }))
             putExtra(PhoneService.EXTRA_RESULT_CODE, resultCode)
             putExtra(PhoneService.EXTRA_RESULT_DATA, data)
         }

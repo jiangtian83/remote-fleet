@@ -324,6 +324,7 @@ class PhoneService : Service() {
         reconnect?.let { mainHandler.removeCallbacks(it) }
         reconnect = null
         status = "正在连接 $addr…"
+        // addr 可以是 host:port（局域网直连）或 host:port/d/<电脑设备号>（经中继，连中继的手机网关）
         val req = Request.Builder().url("ws://$addr/phone").build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {

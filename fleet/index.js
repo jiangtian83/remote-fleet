@@ -11,6 +11,8 @@ import dgram from 'node:dgram';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { Readable } from 'node:stream';
+import { EventEmitter } from 'node:events';
 import { WebSocketServer, WebSocket } from 'ws';
 import { loadNative, respawnAndWait, isWsl } from './native.js';
 import { createMacPointer } from '../agent/pointer-mac.js';
@@ -32,7 +34,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v24';
+const VERSION = 'peer-v25';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -2101,6 +2103,11 @@ function handleRelayConnClosed(conn) {
   for (const p of conn.pending.values()) { clearTimeout(p.timer); p.reject(new Error('中继连接中断')); }
   conn.pending.clear();
   for (const link of [...conn.links]) { try { link.close(); } catch {} }
+  for (const [tid, t] of [...hubTunnels]) {
+    if (t.conn !== conn) continue;
+    hubTunnels.delete(tid);
+    try { t.close && t.close(1011, 'relay-closed'); } catch {}
+  }
   if (state.primaryHubId === conn.hubId) { state.primaryHubId = ''; scheduleRelayRefresh(300); }
 }
 function onRelayConnMessage(conn, m) {
@@ -2144,6 +2151,11 @@ function handleDirectory(entries, hubId) {
 }
 function handleRelayFrom(conn, from, payload) {
   if (!payload || typeof payload !== 'object') return;
+  if (payload.t === 'mtun') {
+    // 中继手机网关隧道：只接受来自当前所连中继本身的消息
+    if (conn && from === conn.hubId) handleHubTunnel(conn, payload);
+    return;
+  }
   if (payload.t === 'eo') { handleRelayEo(conn, from, payload); return; }
   if (payload.t === 'eo_ack') {
     const hs = relayHandshakes.get(String(payload.sid || ''));
@@ -2399,6 +2411,7 @@ async function refreshLanProbing() {
 }
 const phoneService = createPhoneService({
   cfg, saveConfig, log, lanIPv4List, getProto: () => PROTO,
+  relayInfo: () => relayPhoneBase(),
   onChange: () => { try { broadcastState(); } catch {} }
 });
 
@@ -3790,6 +3803,200 @@ function handleConsoleUpgrade(req, socket, head) {
 }
 consoleServer.on('upgrade', handleConsoleUpgrade);
 
+// ---------- 经中继的手机接入：中继把手机的 HTTP / WebSocket 请求隧道给本机控制台处理 ----------
+// 中继（relay/server.mjs 手机网关，默认端口 = 中继端口 + 10）→ 本机：{t:'mtun', k:'req'|'wsopen'|'wsmsg'|'wsclose'}
+// 本机 → 中继：{t:'mtun', k:'res'|'wsopen'|'wsmsg'|'wsclose'}，经 relay_to 发给中继自身
+// 鉴权仍在本机完成：HTTP 用访问码 / Cookie，WS 用 consoleAllowed；/phone 由 phoneService 的 register 校验配对码 / 令牌
+const hubTunnels = new Map(); // id → { kind:'console'|'phone', conn, onData, close }
+const TUNNEL_MAX_BODY = 48 * 1024 * 1024;
+
+function relayTunnelSend(conn, payload) {
+  try { relaySendTo(conn, conn.hubId, payload); return true; } catch { return false; }
+}
+function makeTunnelReq(method, reqPath, headers, bodyBuf) {
+  const req = new Readable({ read() {} });
+  req.method = method || 'GET';
+  req.url = reqPath || '/';
+  req.headers = { ...(headers || {}) };
+  req.httpVersion = '1.1';
+  req.socket = { remoteAddress: 'relay-tunnel', remoteFamily: 'IPv4', encrypted: false };
+  req.connection = req.socket;
+  process.nextTick(() => { if (bodyBuf && bodyBuf.length) req.push(bodyBuf); req.push(null); });
+  return req;
+}
+function makeTunnelRes(onDone) {
+  const headers = {};
+  const chunks = [];
+  let size = 0, finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    try { onDone(res, Buffer.concat(chunks)); } catch {}
+  };
+  const res = {
+    statusCode: 200, statusMessage: '', headersSent: false, writableEnded: false, destroyed: false, _headers: headers,
+    setHeader(k, v) { headers[String(k).toLowerCase()] = v; },
+    getHeader(k) { return headers[String(k).toLowerCase()]; },
+    getHeaders() { return { ...headers }; },
+    removeHeader(k) { delete headers[String(k).toLowerCase()]; },
+    writeHead(status, hdrs) {
+      res.statusCode = Number(status) || 200;
+      if (hdrs && typeof hdrs === 'object') {
+        if (Array.isArray(hdrs)) { for (let i = 0; i + 1 < hdrs.length; i += 2) headers[String(hdrs[i]).toLowerCase()] = hdrs[i + 1]; }
+        else for (const [k, v] of Object.entries(hdrs)) headers[String(k).toLowerCase()] = v;
+      }
+      res.headersSent = true;
+      return res;
+    },
+    write(chunk, enc, cb) {
+      if (res.destroyed) return false;
+      if (chunk && chunk.length) {
+        const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), typeof enc === 'string' ? enc : 'utf8');
+        chunks.push(b); size += b.length;
+        if (size > TUNNEL_MAX_BODY) { res.destroy(); return false; }
+      }
+      if (typeof enc === 'function') enc(); else if (typeof cb === 'function') cb();
+      return true;
+    },
+    end(chunk, enc, cb) {
+      if (chunk) res.write(chunk, enc, typeof enc === 'function' ? undefined : cb);
+      else if (typeof enc === 'function') enc();
+      else if (typeof cb === 'function') cb();
+      if (res.writableEnded) return res;
+      res.writableEnded = true;
+      finish();
+      return res;
+    },
+    on() { return res; }, once() { return res; }, off() { return res; }, removeListener() { return res; }, addListener() { return res; }, emit() { return false; },
+    setTimeout() {}, cork() {}, uncork() {}, flushHeaders() {},
+    destroy() { res.destroyed = true; if (!res.writableEnded) { res.writableEnded = true; finish(); } return res; }
+  };
+  return res;
+}
+function makeTunnelConsoleWs(conn, id) {
+  const em = new EventEmitter();
+  let closedLocal = false;
+  const ws = {
+    readyState: 1, OPEN: 1, CLOSED: 3, _alive: true, _mobile: true, _tunnel: true, bufferedAmount: 0,
+    on(ev, fn) { em.on(ev, fn); return ws; },
+    once(ev, fn) { em.on(ev, fn); return ws; },
+    off(ev, fn) { em.off(ev, fn); return ws; },
+    removeListener(ev, fn) { em.off(ev, fn); return ws; },
+    addEventListener(ev, fn) { em.on(ev, fn); },
+    send(data) {
+      if (ws.readyState !== 1 || closedLocal) return;
+      const s = typeof data === 'string' ? data : Buffer.from(data).toString('utf8');
+      relayTunnelSend(conn, { t: 'mtun', k: 'wsmsg', id, bin: 0, data: s });
+    },
+    ping() {}, pong() {},
+    close(code, reason) {
+      if (closedLocal) return;
+      closedLocal = true; ws.readyState = 3;
+      relayTunnelSend(conn, { t: 'mtun', k: 'wsclose', id, code: Number(code) || 1000, reason: String(reason || '').slice(0, 120) });
+      em.emit('close', Number(code) || 1000, Buffer.from(String(reason || '')));
+    },
+    terminate() { ws.close(1000, 'terminated'); },
+    _emit(ev, ...args) { em.emit(ev, ...args); },
+    _remoteClose(code, reason) {
+      if (closedLocal) return;
+      closedLocal = true; ws.readyState = 3;
+      em.emit('close', Number(code) || 1000, Buffer.from(String(reason || '')));
+    }
+  };
+  return ws;
+}
+function handleHubTunnel(conn, p) {
+  if (!p || typeof p !== 'object' || p.t !== 'mtun') return;
+  const id = String(p.id || '');
+  if (!id) return;
+  if (p.k === 'req') {
+    if (hubTunnels.has(id)) return;
+    let body = Buffer.alloc(0);
+    try { body = p.body ? Buffer.from(String(p.body), 'base64') : Buffer.alloc(0); } catch { body = Buffer.alloc(0); }
+    const req = makeTunnelReq(String(p.method || 'GET'), String(p.path || '/'), p.headers, body);
+    const res = makeTunnelRes((r, buf) => {
+      relayTunnelSend(conn, { t: 'mtun', k: 'res', id, status: r.statusCode, headers: r._headers, body: buf.toString('base64') });
+    });
+    Promise.resolve(consoleHandle(req, res)).catch(err => {
+      if (!res.writableEnded) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ok: false, error: 'tunnel error: ' + (err && err.message ? err.message : String(err)) }));
+      }
+    });
+    return;
+  }
+  if (p.k === 'wsopen') {
+    const pathStr = String(p.path || '/');
+    let url;
+    try { url = new URL(pathStr, 'http://tunnel.local'); } catch { relayTunnelSend(conn, { t: 'mtun', k: 'wsopen', id, ok: false, error: 'bad-path' }); return; }
+    const fakeReq = { url: pathStr, method: 'GET', headers: { ...(p.headers || {}) }, socket: { remoteAddress: 'relay-tunnel' } };
+    fakeReq.headers.upgrade = 'websocket';
+    if (url.pathname === '/console') {
+      if (!consoleAllowed(fakeReq, url)) { relayTunnelSend(conn, { t: 'mtun', k: 'wsopen', id, ok: false, error: 'forbidden' }); return; }
+      const ws = makeTunnelConsoleWs(conn, id);
+      hubTunnels.set(id, {
+        kind: 'console', conn,
+        onData: d => ws._emit('message', Buffer.isBuffer(d) ? d : Buffer.from(String(d), 'utf8')),
+        close: (c, r) => ws._remoteClose(c, r)
+      });
+      relayTunnelSend(conn, { t: 'mtun', k: 'wsopen', id, ok: true });
+      try { attachConsoleClient(ws, fakeReq); } catch {}
+      return;
+    }
+    if (url.pathname === '/phone') {
+      if (!cfg.phoneLink || !phoneService.isListening()) { relayTunnelSend(conn, { t: 'mtun', k: 'wsopen', id, ok: false, error: 'phone-disabled' }); return; }
+      const queued = [];
+      let local;
+      try { local = new WebSocket(`ws://127.0.0.1:${cfg.phonePort}/phone`, { perMessageDeflate: false, maxPayload: 40 * 1024 * 1024, headers: { 'X-RF-Via': 'relay' } }); }
+      catch { relayTunnelSend(conn, { t: 'mtun', k: 'wsopen', id, ok: false, error: 'phone-unreachable' }); return; }
+      let sentOpen = false;
+      const entry = {
+        kind: 'phone', conn,
+        onData: d => { try { if (local.readyState === WebSocket.OPEN) local.send(d); else if (queued.length < 64) queued.push(d); } catch {} },
+        close: (c, r) => {
+          // 1005/1006 等保留关闭码不能主动发送（ws 会抛异常导致关不掉），统一用 1000
+          const cc = Number(c) || 1000;
+          const safe = (cc === 1000 || (cc >= 1001 && cc <= 1003) || (cc >= 1007 && cc <= 1011) || (cc >= 3000 && cc <= 4999)) ? cc : 1000;
+          try { local.close(safe, String(r || '')); } catch {}
+        }
+      };
+      hubTunnels.set(id, entry);
+      local.on('open', () => {
+        if (sentOpen) return;
+        sentOpen = true;
+        relayTunnelSend(conn, { t: 'mtun', k: 'wsopen', id, ok: true });
+        for (const d of queued.splice(0)) { try { local.send(d); } catch {} }
+      });
+      local.on('message', (data, isBinary) => {
+        if (isBinary) relayTunnelSend(conn, { t: 'mtun', k: 'wsmsg', id, bin: 1, data: Buffer.from(data).toString('base64') });
+        else relayTunnelSend(conn, { t: 'mtun', k: 'wsmsg', id, bin: 0, data: data.toString() });
+      });
+      local.on('close', (code, reason) => {
+        if (hubTunnels.get(id) === entry) hubTunnels.delete(id);
+        if (!sentOpen) { sentOpen = true; relayTunnelSend(conn, { t: 'mtun', k: 'wsopen', id, ok: false, error: 'phone-unreachable' }); return; }
+        relayTunnelSend(conn, { t: 'mtun', k: 'wsclose', id, code: code || 1000, reason: String(reason || '') });
+      });
+      local.on('error', () => {});
+      return;
+    }
+    relayTunnelSend(conn, { t: 'mtun', k: 'wsopen', id, ok: false, error: 'not-found' });
+    return;
+  }
+  if (p.k === 'wsmsg') {
+    const t = hubTunnels.get(id);
+    if (!t) return;
+    const data = p.bin ? Buffer.from(String(p.data || ''), 'base64') : String(p.data ?? '');
+    try { t.onData && t.onData(data); } catch {}
+    return;
+  }
+  if (p.k === 'wsclose') {
+    const t = hubTunnels.get(id);
+    if (!t) return;
+    hubTunnels.delete(id);
+    try { t.close && t.close(Number(p.code) || 1000, String(p.reason || '')); } catch {}
+  }
+}
+
 // ---------- 手机接入（控制端）：独立监听 0.0.0.0 的 HTTP 端口，仅带访问码/令牌可访问 ----------
 const mobileServer = http.createServer(consoleHandle);
 mobileServer.on('upgrade', handleConsoleUpgrade);
@@ -3833,6 +4040,25 @@ function stopMobileServer() {
     setTimeout(resolve, 500);
   });
 }
+// 当前主中继是否提供「手机接入网关」：返回 { hubId, name, mobilePort, hosts:[...] } 或 null
+// 中继目录里的自身条目会带 mobilePort（peer-v25 起的新中继）；老中继没有这个字段，就不出中继二维码
+function relayPhoneBase() {
+  const hubId = state.primaryHubId;
+  if (!hubId) return null;
+  const conn = relayPool.get(hubId);
+  if (!conn || !conn.ready) return null;
+  const entry = remoteDir.get(hubId) || {};
+  const port = Number(entry.mobilePort) || 0;
+  if (!(port >= 1 && port <= 65535)) return null;
+  const all = [];
+  const add = h => { h = String(h || '').trim(); if (!h || all.includes(h)) return; all.push(h); };
+  for (const a of normalizeAddrs(entry.addrs)) add(a.host);
+  for (const a of relayNodeAddrs(hubId)) add(a.host);
+  if (!all.length) return null;
+  const isLoop = h => h === '127.0.0.1' || h === '::1' || h === 'localhost' || h.startsWith('127.');
+  const hosts = [...all.filter(h => !isLoop(h)), ...all.filter(isLoop)].slice(0, 3);
+  return { hubId, name: String(entry.name || '').trim() || '中继', mobilePort: port, hosts };
+}
 function mobileInfo(loopback = true) {
   const port = cfg.mobilePort;
   const base = { ok: true, enabled: !!cfg.mobileConsole, port, clients: mobileClients.size, isMobile: !loopback, running: mobileListening() };
@@ -3842,7 +4068,14 @@ function mobileInfo(loopback = true) {
     const url = `http://${x.ip}:${port}/?c=${code}`;
     return { name: x.name, ip: x.ip, url, plain: `http://${x.ip}:${port}`, qr: qrSvg(url, { pixel: 4, alt: `手机接入 ${x.ip}` }) };
   });
-  return { ...base, code, urls };
+  const relay = relayPhoneBase();
+  if (relay) {
+    for (const host of relay.hosts) {
+      const url = `http://${host}:${relay.mobilePort}/d/${cfg.deviceId}/?c=${code}`;
+      urls.push({ name: `中继 · ${relay.name}`, ip: host, url, plain: `http://${host}:${relay.mobilePort}/`, relay: true, qr: qrSvg(url, { pixel: 4, alt: `手机接入(中继) ${host}` }) });
+    }
+  }
+  return { ...base, code, urls, relay: relay ? { hubId: relay.hubId, name: relay.name, mobilePort: relay.mobilePort } : null };
 }
 async function mobileAction(body) {
   if (body.action === 'kick') { kickMobileClients('kicked'); return { ...mobileInfo(true), kicked: true }; }
@@ -3870,7 +4103,7 @@ async function mobileAction(body) {
   }
   return mobileInfo(true);
 }
-consoleWss.on('connection', (ws, req) => {
+function attachConsoleClient(ws, req) {
   ws._alive = true;
   ws.on('pong', () => { ws._alive = true; });
   ws._mobile = !!(req && !isLoopback(req));
@@ -3898,7 +4131,8 @@ consoleWss.on('connection', (ws, req) => {
   });
   ws.on('close', () => { consoleClients.delete(ws); mobileClients.delete(ws); });
   ws.on('error', () => {});
-});
+}
+consoleWss.on('connection', attachConsoleClient);
 
 // ---------- wss 服务（/peer 直连 + /relay 中继转发） ----------
 const httpsServer = https.createServer({

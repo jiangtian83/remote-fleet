@@ -17,7 +17,7 @@ function safeEqual(a, b) {
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
-export function createPhoneService({ cfg, saveConfig, log, lanIPv4List, getProto, onChange }) {
+export function createPhoneService({ cfg, saveConfig, log, lanIPv4List, getProto, onChange, relayInfo }) {
   const live = new Map(); // 规范 ID（phone:xxx）→ { ws, id, deviceId, name, width, height, ip, busy, link, at }
   let httpServer = null;
   let wss = null;
@@ -78,7 +78,16 @@ export function createPhoneService({ cfg, saveConfig, log, lanIPv4List, getProto
       const url = `rfphone://${addr}?code=${code}`;
       return { name: x.name, ip: x.ip, addr, url, qr: qrSvg(url, { pixel: 4, alt: `手机被控端 ${addr}` }) };
     });
-    return { ...base, code, urls };
+    // 经中继：App 用 host:端口/d/<电脑设备号> 作为地址（二维码是完整 rfphone:// 链接，含 dev）
+    const relay = typeof relayInfo === 'function' ? relayInfo() : null;
+    if (relay) {
+      for (const host of relay.hosts) {
+        const addr = `${host}:${relay.mobilePort}/d/${cfg.deviceId}`;
+        const url = `rfphone://${host}:${relay.mobilePort}?code=${code}&dev=${cfg.deviceId}`;
+        urls.push({ name: `中继 · ${relay.name}`, ip: host, addr, url, relay: true, qr: qrSvg(url, { pixel: 4, alt: `手机被控端(中继) ${host}` }) });
+      }
+    }
+    return { ...base, code, urls, relay: relay ? { hubId: relay.hubId, name: relay.name, mobilePort: relay.mobilePort } : null };
   }
 
   function broadcast() { try { onChange && onChange(); } catch {} }
@@ -89,7 +98,8 @@ export function createPhoneService({ cfg, saveConfig, log, lanIPv4List, getProto
   }
 
   function handleConnection(ws, req) {
-    const ip = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+    const viaRelay = String((req.headers && req.headers['x-rf-via']) || '') === 'relay';
+    const ip = viaRelay ? '经中继' : String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
     let registered = false;
     const onRegister = raw => {
       if (registered) return;

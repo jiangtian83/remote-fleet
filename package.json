@@ -1,6 +1,6 @@
 {
   "name": "remote-fleet",
-  "version": "0.23.0",
+  "version": "0.24.0",
   "private": true,
   "description": "Remote Fleet peer-v24: decentralized remote desktop with auto-update, low-latency capture pipeline, relay backpressure and SD cap for relay sessions, round-trip view-only state, and phone access - phones as a browser console via QR code (LAN or Tailscale, touch bar for right-click/Esc/Tab/Enter/Backspace/Ctrl/Alt/wheel/keyboard) plus an Android phone-as-controlled-device app (Kotlin/Gradle source in android/, screen capture + accessibility gestures, pair with a 6-digit code, appears as a device in the console)",
   "type": "module",
@@ -17,7 +17,8 @@
     "smoke:relay": "node scripts/relay-smoke.mjs",
     "smoke:qr": "node scripts/qr-smoke.mjs",
     "smoke:mobile": "node scripts/mobile-smoke.mjs",
-    "smoke:phone": "node scripts/phone-smoke.mjs"
+    "smoke:phone": "node scripts/phone-smoke.mjs",
+    "smoke:mrelay": "node scripts/mobile-relay-smoke.mjs"
   },
   "dependencies": {
     "@nut-tree-fork/nut-js": "^4.2.6",

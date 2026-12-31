@@ -438,3 +438,13 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
   .ssize, .stime { display: none; }
   .sact { min-width: 0; }
 }
+
+/* 手机会话：隐藏顶栏，把整屏留给远端画面与触屏操作栏（避免底部按钮被挤出屏幕又划不动） */
+.client-mobile.in-session .topbar { display: none; }
+.client-mobile.in-session .layout { height: 100vh; height: 100dvh; min-height: 0; }
+.client-mobile.in-session .workspace { padding: 4px; height: 100vh; height: 100dvh; overflow: hidden; }
+.client-mobile.in-session .session { height: calc(100vh - 8px); height: calc(100dvh - 8px); }
+.client-mobile.in-session .toast { bottom: 66px; }
+/* 缩放后的画面用 transform 平移；触屏手势在 app.js 里处理（单指平移、双指捏合） */
+.stage { overflow: hidden; }
+.stage canvas { will-change: transform; transform-origin: 50% 50%; }

@@ -2,14 +2,23 @@
 // 纯 Node 标准库 + ws，无原生依赖，可在任意公网 Linux/Windows 主机运行。
 // 用法：node relay/server.mjs   （RF_RELAY_PORT=17600 RF_RELAY_CONFIG=... RF_RELAY_NAME=...）
 import https from 'node:https';
+import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { loadIdentity, idFromCert } from '../fleet/identity.js';
 
 const PORT = Number(process.env.RF_RELAY_PORT || 17600);
 const HOST = process.env.RF_RELAY_HOST || '0.0.0.0';
+// 手机接入网关：浏览器 / Android App 通过这个明文 HTTP/WS 端口访问某台已接入本中继的电脑，
+// 中继把请求经现有中继连接隧道给电脑处理（鉴权仍由电脑端访问码 / 配对码完成）。
+const MOBILE_PORT = Number(process.env.RF_RELAY_MOBILE_PORT || (PORT === 17600 ? 17610 : PORT + 10));
+const MOBILE_HOST = process.env.RF_RELAY_MOBILE_HOST || HOST;
+const TUNNEL_HTTP_TIMEOUT = 60000;
+const TUNNEL_HTTP_MAX = 8 * 1024 * 1024;
+const TUNNEL_WS_TIMEOUT = 12000;
 const PUBLIC_HOST = String(process.env.RF_RELAY_PUBLIC || '').trim();
 const NAME = process.env.RF_RELAY_NAME || 'RF Relay';
 const CFG = process.env.RF_RELAY_CONFIG || path.join(path.dirname(fileURLToPath(import.meta.url)), 'relay-config.json');
@@ -50,7 +59,7 @@ function buildRelaySnapshot() {
   };
   put({ id: identity.deviceId, name: NAME, os: process.platform, arch: process.arch,
     screen: { width: 0, height: 0 }, version: 'relay-1', proto: 1, state: 'idle', role: 'relay',
-    relay: true, relayPort: PORT, hub: identity.deviceId,
+    relay: true, relayPort: PORT, mobilePort: MOBILE_PORT, hub: identity.deviceId,
     addrs: PUBLIC_HOST ? [{ host: PUBLIC_HOST, port: PORT, src: 'manual' }] : [] });
   for (const c of hubClients.values()) {
     if (c.self) put({ ...c.self, hub: identity.deviceId, addrs: (c.self.addrs || []).filter(a => a.src !== 'loopback') });
@@ -80,6 +89,8 @@ function handleRelaySocket(ws, nodeId) {
         break;
       }
       case 'relay_to': {
+        // 发给中继自己：客户端经中继回传的手机网关隧道消息（HTTP 响应 / WS 数据）
+        if (String(m.to || '') === identity.deviceId) { handleTunnelFromClient(nodeId, m.payload); break; }
         const target = hubClients.get(String(m.to || ''));
         if (!target || target.goneAt || !target.ws || target.ws.readyState !== WebSocket.OPEN) {
           rawSend(ws, { type: 'relay_err', nonce: m.nonce, error: 'offline' });
@@ -93,6 +104,7 @@ function handleRelaySocket(ws, nodeId) {
     }
   });
   ws.on('close', () => {
+    dropTunnelsOf(nodeId, ws, 1011, 'pc-offline');
     if (hubClients.get(nodeId) !== client) return;
     client.goneAt = Date.now();
     client.ws = null;
@@ -117,7 +129,7 @@ const server = https.createServer({
     return res.end(JSON.stringify({
       deviceId: identity.deviceId, name: NAME, os: process.platform, arch: process.arch,
       screen: { width: 0, height: 0 }, monitors: 0, port: PORT, consolePort: 0,
-      version: 'relay-1', proto: 1, state: 'idle', role: 'relay', relay: true, relayPort: PORT,
+      version: 'relay-1', proto: 1, state: 'idle', role: 'relay', relay: true, relayPort: PORT, mobilePort: MOBILE_PORT,
       hub: identity.deviceId,
       addrs: PUBLIC_HOST ? [{ host: PUBLIC_HOST, port: PORT, src: 'manual' }] : []
     }));
@@ -183,6 +195,197 @@ setInterval(() => {
   }
 }, 20000).unref();
 
+// ---------- 手机接入网关（HTTP/WS → 已接入的电脑） ----------
+// 手机浏览器 / Android App 连到本中继的 MOBILE_PORT：
+//   /d/<电脑设备ID>/...   直接指定电脑（二维码里的地址），并写入 rf_hub Cookie
+//   /...                  用 rf_hub Cookie 找电脑（页面随后请求的 /api/*、/console）
+// 请求体与 WS 帧经中继连接以 {t:'mtun'} 消息隧道给电脑，鉴权（访问码 / 配对码 / Cookie）仍由电脑端完成。
+const tunnels = new Map(); // id → { kind:'http'|'ws', device, ... }
+let tunnelSeq = 0;
+
+// WebSocket 关闭码：1005/1006 等保留码不能主动发送，统一降级为 1000
+function safeCloseCode(code) {
+  const n = Number(code) || 1000;
+  return (n === 1000 || (n >= 1001 && n <= 1003) || (n >= 1007 && n <= 1011) || (n >= 3000 && n <= 4999)) ? n : 1000;
+}
+function relayTunnelSend(device, payload) {
+  const c = hubClients.get(device);
+  if (!c || c.goneAt || !c.ws || c.ws.readyState !== WebSocket.OPEN) return false;
+  rawSend(c.ws, { type: 'relay_from', from: identity.deviceId, payload });
+  return true;
+}
+function dropTunnelsOf(device, clientWs, code = 1011, reason = 'pc-offline') {
+  for (const [id, t] of [...tunnels]) {
+    if (t.device !== device) continue;
+    if (clientWs && t.clientWs && t.clientWs !== clientWs) continue; // 旧连接关闭时不要误伤新连接上的隧道
+    tunnels.delete(id);
+    clearTimeout(t.timer);
+    if (t.kind === 'ws') { try { t.ws.close(code, reason); } catch {} }
+    else if (t.res && !t.res.writableEnded) { try { gwText(t.res, 503, '那台电脑已断开中继，请确认电脑端 Remote Fleet 正在运行后重试'); } catch {} }
+  }
+}
+function parseCookieHeader(raw) {
+  const out = {};
+  for (const part of String(raw || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+const DEV_ID_RE = /^[a-f0-9]{32}$/;
+function gwTarget(url, req) {
+  const m = /^\/d\/([a-f0-9]{32})(\/.*)?$/.exec(url.pathname);
+  if (m) return { device: m[1], inner: (m[2] || '/') + (url.search || ''), viaPrefix: true };
+  const ck = parseCookieHeader(req.headers.cookie);
+  if (DEV_ID_RE.test(ck.rf_hub || '')) return { device: ck.rf_hub, inner: url.pathname + (url.search || ''), viaPrefix: false };
+  return null;
+}
+const HOP_REQ = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'sec-websocket-key', 'sec-websocket-version', 'sec-websocket-extensions', 'accept-encoding', 'expect', 'content-length']);
+const HOP_RES = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'content-encoding', 'content-length']);
+function filterReqHeaders(h) {
+  const out = {};
+  for (const [k, v] of Object.entries(h || {})) {
+    if (v === undefined) continue;
+    if (HOP_REQ.has(k.toLowerCase())) continue;
+    out[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : String(v);
+  }
+  return out;
+}
+function filterResHeaders(h) {
+  const out = {};
+  for (const [k, v] of Object.entries(h || {})) {
+    if (v === undefined) continue;
+    if (HOP_RES.has(k.toLowerCase())) continue;
+    out[k.toLowerCase()] = v;
+  }
+  return out;
+}
+function addSetCookie(headers, cookie) {
+  const cur = headers['set-cookie'];
+  if (!cur) headers['set-cookie'] = [cookie];
+  else if (Array.isArray(cur)) cur.push(cookie);
+  else headers['set-cookie'] = [String(cur), cookie];
+}
+function gwText(res, status, msg) {
+  const html = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Remote Fleet 中继</title><body style="font:15px/1.7 -apple-system,'PingFang SC','Microsoft YaHei',sans-serif;padding:28px;color:#1e293b"><b>Remote Fleet 手机接入（中继）</b><p>${String(msg).replace(/[<>&]/g, c => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]))}</p></body>`;
+  try { res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(html); } catch {}
+}
+
+function handleGatewayHttp(req, res) {
+  let url; try { url = new URL(req.url, 'http://relay.local'); } catch { return gwText(res, 400, '请求无效'); }
+  if (url.pathname === '/healthz') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('rf-relay-mobile\n'); }
+  const tgt = gwTarget(url, req);
+  if (!tgt) return gwText(res, 404, '请扫描电脑端「设置 → 手机接入」面板里的二维码（地址里要带电脑设备编号）。');
+  const c = hubClients.get(tgt.device);
+  if (!c || c.goneAt || !c.ws || c.ws.readyState !== WebSocket.OPEN) return gwText(res, 503, '那台电脑当前离线（或没有接入本中继）。请确认电脑端 Remote Fleet 正在运行，并已接入同一个中继。');
+  const chunks = [];
+  let size = 0, aborted = false;
+  req.on('data', chunk => { size += chunk.length; if (size > TUNNEL_HTTP_MAX) { aborted = true; try { req.destroy(); } catch {} return; } chunks.push(chunk); });
+  req.on('error', () => {});
+  req.on('end', () => {
+    if (aborted) return gwText(res, 413, '请求内容过大（经中继上传上限 8MB）');
+    const id = 'h' + (++tunnelSeq).toString(36) + crypto.randomBytes(3).toString('hex');
+    const body = Buffer.concat(chunks);
+    const headers = filterReqHeaders(req.headers);
+    if (body.length) headers['content-length'] = String(body.length);
+    const t = { kind: 'http', device: tgt.device, clientWs: c.ws, res, viaPrefix: tgt.viaPrefix, timer: null, at: Date.now() };
+    t.timer = setTimeout(() => {
+      if (tunnels.get(id) !== t) return;
+      tunnels.delete(id);
+      if (!res.writableEnded) gwText(res, 504, '电脑端响应超时，请确认电脑端程序正常后重试。');
+    }, TUNNEL_HTTP_TIMEOUT);
+    tunnels.set(id, t);
+    const ok = relayTunnelSend(tgt.device, { t: 'mtun', k: 'req', id, method: req.method, path: tgt.inner, headers, body: body.toString('base64') });
+    if (!ok) { clearTimeout(t.timer); tunnels.delete(id); gwText(res, 503, '那台电脑刚刚离线，请稍后重试。'); }
+  });
+}
+function handleTunnelFromClient(nodeId, p) {
+  if (!p || typeof p !== 'object' || p.t !== 'mtun') return;
+  const id = String(p.id || '');
+  const t = tunnels.get(id);
+  if (!t || t.device !== nodeId) return;
+  if (t.clientWs && t.clientWs !== hubClients.get(nodeId)?.ws) return;
+  if (t.kind === 'http') {
+    if (p.k !== 'res') return;
+    clearTimeout(t.timer);
+    tunnels.delete(id);
+    const buf = Buffer.from(String(p.body || ''), 'base64');
+    const headers = filterResHeaders(p.headers || {});
+    headers['content-length'] = String(buf.length);
+    if (t.viaPrefix) addSetCookie(headers, `rf_hub=${nodeId}; Path=/; Max-Age=${30 * 24 * 3600}; SameSite=Lax`);
+    try { t.res.writeHead(Number(p.status) || 200, headers); t.res.end(buf); } catch {}
+    return;
+  }
+  if (t.kind === 'ws') {
+    if (p.k === 'wsopen') {
+      clearTimeout(t.timer);
+      if (p.ok) {
+        t.open = true;
+        for (const m of t.queue.splice(0)) relayTunnelSend(nodeId, m);
+      } else {
+        tunnels.delete(id);
+        try { t.ws.close(1008, String(p.error || 'denied').slice(0, 60)); } catch {}
+      }
+      return;
+    }
+    if (p.k === 'wsmsg') {
+      if (t.ws.readyState !== WebSocket.OPEN) return;
+      try { t.ws.send(p.bin ? Buffer.from(String(p.data || ''), 'base64') : String(p.data ?? '')); } catch {}
+      return;
+    }
+    if (p.k === 'wsclose') {
+      tunnels.delete(id);
+      try { t.ws.close(safeCloseCode(p.code), String(p.reason || '').slice(0, 60)); } catch {}
+    }
+  }
+}
+
+const mobileServer = http.createServer(handleGatewayHttp);
+const gwWss = new WebSocketServer({ noServer: true, maxPayload: 40 * 1024 * 1024, perMessageDeflate: false });
+mobileServer.on('upgrade', (req, socket, head) => {
+  try {
+    const url = new URL(req.url, 'http://relay.local');
+    const tgt = gwTarget(url, req);
+    if (!tgt) {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const c = hubClients.get(tgt.device);
+    if (!c || c.goneAt || !c.ws || c.ws.readyState !== WebSocket.OPEN) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    gwWss.handleUpgrade(req, socket, head, ws => {
+      const device = tgt.device;
+      const id = 'w' + (++tunnelSeq).toString(36) + crypto.randomBytes(3).toString('hex');
+      const t = { kind: 'ws', device, clientWs: c.ws, ws, open: false, queue: [], timer: null };
+      t.timer = setTimeout(() => {
+        if (tunnels.get(id) !== t) return;
+        tunnels.delete(id);
+        try { ws.close(1013, 'pc-timeout'); } catch {}
+      }, TUNNEL_WS_TIMEOUT);
+      tunnels.set(id, t);
+      ws.on('message', (data, isBinary) => {
+        const m = { t: 'mtun', k: 'wsmsg', id, bin: isBinary ? 1 : 0, data: isBinary ? Buffer.from(data).toString('base64') : data.toString() };
+        if (!t.open) { if (t.queue.length < 64) t.queue.push(m); return; }
+        relayTunnelSend(device, m);
+      });
+      ws.on('close', (code, reason) => {
+        clearTimeout(t.timer);
+        if (tunnels.get(id) === t) tunnels.delete(id);
+        if (t.open) relayTunnelSend(device, { t: 'mtun', k: 'wsclose', id, code: safeCloseCode(code), reason: String(reason || '').slice(0, 120) });
+      });
+      ws.on('error', () => {});
+      relayTunnelSend(device, { t: 'mtun', k: 'wsopen', id, path: tgt.inner, headers: filterReqHeaders(req.headers) });
+    });
+  } catch { try { socket.destroy(); } catch {} }
+});
+mobileServer.on('error', err => { log(`手机网关端口 ${MOBILE_PORT} 启动失败：${err.message}（不影响中继转发）`); });
+
 server.listen(PORT, HOST, () => {
   log(`hubId=${identity.deviceId} 监听 ${HOST}:${PORT} 名称=${NAME}`);
+  mobileServer.listen(MOBILE_PORT, MOBILE_HOST, () => log(`手机接入网关 ${MOBILE_HOST}:${MOBILE_PORT}（明文 HTTP，供手机浏览器 / Android App 经中继访问）`));
 });
