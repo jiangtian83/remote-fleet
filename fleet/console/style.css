@@ -471,7 +471,8 @@ input, select { padding: 6px 9px; border: 1px solid var(--border); border-radius
 }
 
 /* ---------- peer-v28：竖屏时强制横屏（浏览器拒绝全屏 / 不支持方向锁定时的兜底） ---------- */
-body.force-landscape { overflow: hidden; }
+body.force-landscape { overflow: hidden; overscroll-behavior: none; }
+.client-mobile.in-session { overscroll-behavior: none; }
 body.force-landscape #session {
   position: fixed; top: 0; left: 0; right: auto; bottom: auto;
   width: var(--fl-h, 100vh); height: var(--fl-w, 100vw);

@@ -34,7 +34,7 @@ import {
 } from './group.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = 'peer-v36';
+const VERSION = 'peer-v37';
 
 // ---------- 原生依赖（node-screenshots / sharp / nut-js）：动态加载 + 自愈 ----------
 // 以前用静态 import，任一原生模块加载失败整个进程直接崩（同事在 WSL 里装依赖后就是这种报错：
@@ -389,7 +389,7 @@ async function captureFrame(gen) {
       capStats.encodeMs = capStats.encodeMs ? capStats.encodeMs * 0.7 + encodeMs * 0.3 : encodeMs;
       capStats.captureMs = capStats.captureMs ? capStats.captureMs * 0.7 + captureMs * 0.3 : captureMs;
       let frameCursor = null;
-      if (process.platform === 'darwin') { try { frameCursor = await macCursorNorm(r.display); } catch {} }
+      try { frameCursor = await desktopCursorNorm(r.display); } catch {}
       conn.send({
         type: 'frame', seq: ++seq, ts: now, width: info.width, height: info.height,
         sourceWidth: state.sourceSize.width, sourceHeight: state.sourceSize.height,
@@ -937,15 +937,24 @@ function scheduleTextFocusProbe(conn) {
   try { focusProbeTimer.unref?.(); } catch {}
 }
 // ---------- macOS 远程画面里的鼠标指针位置（帧消息附带归一化坐标，控制台画出指针） ----------
-async function macCursorNorm(display) {
-  const helper = await macHelper();
-  if (!helper || typeof helper.pos !== 'function') return null;
-  const pos = await helper.pos();
-  if (!pos) return null;
+async function desktopCursorNorm(display) {
   const disp = state.monitors[display | 0];
   const w = Number(disp?.width) || state.sourceSize.width || 0;
   const h = Number(disp?.height) || state.sourceSize.height || 0;
   if (!w || !h) return null;
+  let pos = null;
+  if (process.platform === 'darwin') {
+    const helper = await macHelper();
+    if (!helper || typeof helper.pos !== 'function') return null;
+    pos = await helper.pos();
+  } else {
+    // Windows / Linux：截图同样不包含系统指针，用 nut-js 读取鼠标位置一并下发给控制端叠加显示
+    try {
+      const p = await mouse.getPosition();
+      if (p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y))) pos = { x: Number(p.x), y: Number(p.y) };
+    } catch { pos = null; }
+  }
+  if (!pos) return null;
   const nx = (pos.x - (Number(disp?.x) || 0)) / w;
   const ny = (pos.y - (Number(disp?.y) || 0)) / h;
   if (nx < -0.02 || nx > 1.02 || ny < -0.02 || ny > 1.02) return null;  // 指针在别的显示器上：不画

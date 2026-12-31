@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="theme-color" content="#ffffff">
@@ -125,8 +125,9 @@
           <button id="tkDock" data-tk="dock" class="hidden" title="调出被控 Mac 的 Dock">Dock</button>
           <button id="tkPrev" data-tk="prev" class="hidden" title="向左滑屏：上一块屏 / 左边的桌面（也可三指左右滑）">◀ 屏</button>
           <button id="tkNext" data-tk="next" class="hidden" title="向右滑屏：下一块屏 / 右边的桌面（也可三指左右滑）">屏 ▶</button>
-          <button id="tkZoom" data-tk="zoom" title="画面缩放（也可双指捏合 / 双击放大）">缩放 1×</button>
+          <button id="tkZoom" data-tk="zoom" title="画面缩放（也可双指捏合放大）">缩放 1×</button>
           <button id="tkKb" data-tk="keyboard" title="唤起输入法">键盘</button>
+          <button id="tkOrient" data-tk="orient" class="hidden" title="切换横屏 / 竖屏（竖着拿手机时把画面旋转 90° 铺满整屏）">转竖屏</button>
           <button id="tkViewOnly" data-tk="viewonly" title="仅查看：只显示画面，不向对方发送键鼠">仅查看</button>
           <button id="tkMax" data-tk="max" title="横屏全屏 / 还原（进入会话时已自动全屏横屏）">横屏全屏</button>
           <button id="tkLeave" data-tk="leave" class="danger" title="释放控制">释放</button>
@@ -209,7 +210,7 @@
               <button id="mobileKickBtn" class="mini" title="断开所有已连接的手机">全部断开</button>
             </div>
             <div id="mobileUrls" class="mobile-urls"></div>
-            <div class="phone-tip"><b>手机端打开的其实是「本机（这台电脑）的控制台」</b>——手机只是代替这台电脑当主控，设备列表、连接码、配对关系、中继与安全开关都属于这台电脑，手机本身不发现、不配对、也不直接连别的电脑；电脑关机或关掉本机进程，手机立即断开。<br>同一 Wi-Fi 下，用手机相机/微信扫上面的局域网二维码即可打开（或在手机浏览器输入地址并填访问码）。<b>外网</b>：电脑接入中继后，上面会自动多出「中继 · 名字」的二维码，手机在任何网络下扫它就能经中继访问，不用装其他软件（经中继时为明文 HTTP，中继能看到手机控制台流量）。<br>进入控制会话后手机会自动<b>横屏全屏</b>，支持双击 / 双指捏合放大、放大后单指拖动画面。<br>只有带访问码或已扫过码的手机能访问；关闭手机接入会立即更换令牌，旧链接和旧连接全部失效。</div>
+            <div class="phone-tip"><b>手机端打开的其实是「本机（这台电脑）的控制台」</b>——手机只是代替这台电脑当主控，设备列表、连接码、配对关系、中继与安全开关都属于这台电脑，手机本身不发现、不配对、也不直接连别的电脑；电脑关机或关掉本机进程，手机立即断开。<br>同一 Wi-Fi 下，用手机相机/微信扫上面的局域网二维码即可打开（或在手机浏览器输入地址并填访问码）。<b>外网</b>：电脑接入中继后，上面会自动多出「中继 · 名字」的二维码，手机在任何网络下扫它就能经中继访问，不用装其他软件（经中继时为明文 HTTP，中继能看到手机控制台流量）。<br>进入控制会话后手机会自动<b>横屏全屏</b>，支持双指捏合或点「缩放」放大（单指始终控制鼠标，放大后双指拖动平移画面）；触屏栏「转横屏 / 转竖屏」可随时切换。<br>只有带访问码或已扫过码的手机能访问；关闭手机接入会立即更换令牌，旧链接和旧连接全部失效。</div>
           </div>
         </div>
       </div>
@@ -291,6 +292,6 @@
 
   <input type="file" id="fileInput" class="hidden">
   <div id="toast" class="toast hidden"></div>
-  <script type="module" src="/app.js?v=peer-v36"></script>
+  <script type="module" src="/app.js?v=peer-v37"></script>
 </body>
 </html>

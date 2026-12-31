@@ -1,6 +1,6 @@
 // Remote Fleet 控制台前端：只与本机后端（loopback /console WS）通信，所有 TLS/中继/加密由后端完成
 import { openPreview } from './viewer.js';
-const UI_VERSION = 'peer-v36'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
+const UI_VERSION = 'peer-v37'; // 与后端版本不一致时自动刷新页面，避免升级后还停留在旧界面
 const $ = id => document.getElementById(id);
 const els = {
   verTag: $('verTag'), stateDot: $('stateDot'), stateText: $('stateText'), dropHubBtn: $('dropHubBtn'),
@@ -31,7 +31,7 @@ const els = {
   mobileRotateBtn: $('mobileRotateBtn'), mobileKickBtn: $('mobileKickBtn'), mobileUrls: $('mobileUrls'),
   phoneToggleBtn: $('phoneToggleBtn'), phoneState: $('phoneState'), phoneBody: $('phoneBody'), phoneCode: $('phoneCode'),
   phoneRotateBtn: $('phoneRotateBtn'), phoneUrls: $('phoneUrls'), phoneList: $('phoneList'),
-  clipChkLabel: $('clipChkLabel'), touchBar: $('touchBar'), tkRight: $('tkRight'), tkZoom: $('tkZoom'), tkMax: $('tkMax'), mobileNotice: $('mobileNotice'),
+  clipChkLabel: $('clipChkLabel'), touchBar: $('touchBar'), tkRight: $('tkRight'), tkZoom: $('tkZoom'), tkMax: $('tkMax'), tkOrient: $('tkOrient'), mobileNotice: $('mobileNotice'),
   tkDock: $('tkDock'), tkPrev: $('tkPrev'), tkNext: $('tkNext'),
   codeModalTitle: $('codeModalTitle'), codeModalDesc: $('codeModalDesc'),
   filesView: $('filesView'), fileShareChk: $('fileShareChk'), filesRefresh: $('filesRefresh'),
@@ -547,6 +547,7 @@ function startConnect(peer, opts = {}) {
 // ---------- 会话界面 ----------
 function showSessionLocal(peer, status) {
   session = { peer, status, claimed: false, viewOnly: false, lockMax: false, display: 0, clipSync: true, clipAuto: true, monitors: [], stats: null };
+  autoLandscape = true;
   frameSize.delete(peer.id);
   clearScreen();
   els.session.classList.remove('hidden');
@@ -600,6 +601,7 @@ function renderSession(m) {
   const macT = isMacTarget();
   for (const el of [els.macCtl, els.tkDock, els.tkPrev, els.tkNext]) if (el) el.classList.toggle('hidden', !macT);
   if (els.touchBar) els.touchBar.classList.toggle('hidden', !document.body.classList.contains('has-touch'));
+  if (typeof updateOrientButton === 'function') updateOrientButton();
   const tkVO = els.touchBar && els.touchBar.querySelector('button[data-tk="viewonly"]');
   if (tkVO) tkVO.classList.toggle('active', !!session.viewOnly);
   // 显示器下拉（仅变化时重建）
@@ -678,7 +680,7 @@ function updateStatsText(st, rtt) {
 }
 function closeSessionUI(showOverview = true) {
   session = null;
-  flMuted = false;
+  autoLandscape = true;
   document.body.classList.remove('in-session');
   try { resetViewZoom(); } catch {}
   resetTouchBar();
@@ -845,22 +847,54 @@ function sendInput(event) {
     const fx = Math.min(1, Math.max(0, event.x / size.width));
     const fy = Math.min(1, Math.max(0, event.y / size.height));
     lastCursorInputAt = Date.now();
-    if (isMacTarget() && (!remoteCursor || !Number.isFinite(remoteCursor.x) || Math.abs(remoteCursor.x - fx) > 0.0005 || Math.abs(remoteCursor.y - fy) > 0.0005)) {
+    if (supportsCursorOverlay() && (!remoteCursor || !Number.isFinite(remoteCursor.x) || Math.abs(remoteCursor.x - fx) > 0.0005 || Math.abs(remoteCursor.y - fy) > 0.0005)) {
       remoteCursor = { x: fx, y: fy };
       scheduleCursorOverlay();
     }
   }
   sendCmd('input', { event: { ...event, viewWidth: size?.width || 0, viewHeight: size?.height || 0 } });
 }
+function supportsCursorOverlay() {
+  // 手机被控端不叠加指针；Mac / Windows / Linux 桌面被控端的画面都不带系统指针，统一由控制端叠加显示
+  return !!(session && session.peer && session.peer.kind !== 'phone');
+}
 function toViewCoords(clientX, clientY) {
-  const rect = els.screen.getBoundingClientRect();
   const size = session?.peer ? frameSize.get(session.peer.id) : null;
-  if (!size || !size.width || !size.height || !rect.width || !rect.height) return null;
-  if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
+  if (!size || !size.width || !size.height) return null;
+  const cv = els.screen;
   if (isForcedLandscape()) {
-    // 会话顺时针旋转 90°：屏幕 x 对应画面 y（反向），屏幕 y 对应画面 x
+    // 强制横屏：此时 canvas 被祖先的 rotate(90deg) 旋转，个别手机浏览器对旋转后的 getBoundingClientRect
+    // 有偏差；这里改为按未变换的布局尺寸和已知变换直接反算，保证触点与鼠标指针严格一致。
+    const s = els.session;
+    let lx = 0, ly = 0, el = cv, ok = false;
+    while (el) {
+      if (el === s) { ok = true; break; }
+      lx += el.offsetLeft; ly += el.offsetTop;
+      el = el.offsetParent;
+    }
+    const w = cv.offsetWidth, h = cv.offsetHeight;
+    if (ok && w > 0 && h > 0) {
+      // 会话变换：translateX(窗口宽) rotate(90deg) 且固定在 (0,0) ⇒ screenX = 高 - localY, screenY = localX
+      const localX = clientY;
+      const localY = s.offsetHeight - clientX;
+      // 反向应用 canvas 自身的缩放 / 平移（transform-origin: 50% 50%）
+      const zs = viewZoom.s || 1;
+      const u = (localX - lx - w / 2 - viewZoom.ox) / zs + w / 2;
+      const v = (localY - ly - h / 2 - viewZoom.oy) / zs + h / 2;
+      if (u < -0.5 || u > w + 0.5 || v < -0.5 || v > h + 0.5) return null;
+      return {
+        x: Math.round(Math.min(1, Math.max(0, u / w)) * size.width),
+        y: Math.round(Math.min(1, Math.max(0, v / h)) * size.height)
+      };
+    }
+    const rect = cv.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
     return { x: Math.round((clientY - rect.top) / rect.height * size.width), y: Math.round((rect.right - clientX) / rect.width * size.height) };
   }
+  const rect = cv.getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return null;
   return { x: Math.round((clientX - rect.left) / rect.width * size.width), y: Math.round((clientY - rect.top) / rect.height * size.height) };
 }
 function moveIme(ev) {
@@ -923,7 +957,7 @@ els.stage.addEventListener('drop', ev => {
   if (file) startUpload(file);
 });
 
-// ---------- 画面缩放 / 平移（手机端：双指捏合、双击、触屏栏「缩放」按钮） ----------
+// ---------- 画面缩放 / 平移（手机端：双指捏合、触屏栏「缩放」按钮；单指始终控制鼠标） ----------
 // 手机竖屏把 1920×1080 的远端桌面缩得极小，需要放大后拖动画面才能看清并操作其他区域。
 // 只改 canvas 的 CSS transform，坐标换算 toViewCoords() 用 getBoundingClientRect() 自动适配。
 const viewZoom = { s: 1, ox: 0, oy: 0 };
@@ -984,9 +1018,9 @@ function updateZoomLabel() {
   if (b) b.textContent = viewZoom.s > 1.001 ? `缩放 ${viewZoom.s.toFixed(1)}×` : '缩放 1×';
 }
 
-// 移动端：单指移动/点按（放大后单指拖动平移画面）；双指捏合缩放 / 双指上下滑动滚动；双击放大或还原；点按唤起输入法
-let touchState = { mode: null, startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0, twoY: 0 };
-let lastTapAt = 0, lastTapX = 0, lastTapY = 0;
+// 移动端：单指始终控制鼠标（点按=点击，拖动=移动鼠标；放大后依然是 1:1 指向手指下面）；
+// 双指捏合缩放画面；放大后双指拖动平移画面；未放大时双指上下滑 = 远端滚轮；点按不再自动唤起输入法
+let touchState = { mode: null, startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0, twoY: 0, lastMx: 0, lastMy: 0 };
 function touchDist(a, b) { return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); }
 function touchAvg(list) {
   let sx = 0, sy = 0;
@@ -1005,13 +1039,10 @@ els.stage.addEventListener('touchstart', ev => {
   }
   if (ev.touches.length === 1) {
     const t = ev.touches[0];
-    const panning = viewZoom.s > 1.02;
-    touchState = { mode: panning ? 'pan' : 'single', startX: t.clientX, startY: t.clientY, startT: Date.now(), moved: false, lastMove: 0, twoY: 0, lastX: t.clientX, lastY: t.clientY };
-    if (!panning) {
-      // 不在 touchstart 唤起输入法：三指滑屏时第一根手指落下就弹输入法会打乱手势；点按也不再自动弹键盘
-      const p = toViewCoords(t.clientX, t.clientY);
-      if (p) sendInput({ action: 'move', ...p });
-    }
+    touchState = { mode: 'single', startX: t.clientX, startY: t.clientY, startT: Date.now(), moved: false, lastMove: 0, twoY: 0, lastX: t.clientX, lastY: t.clientY };
+    // 落指就把鼠标移到手指位置；之后的每次 move 都换算成同一位置的画面坐标
+    const p = toViewCoords(t.clientX, t.clientY);
+    if (p) sendInput({ action: 'move', ...p });
   } else if (ev.touches.length === 2) {
     const t0 = ev.touches[0], t1 = ev.touches[1];
     const r = els.stage.getBoundingClientRect();
@@ -1023,7 +1054,7 @@ els.stage.addEventListener('touchstart', ev => {
       mode: 'two', startX: 0, startY: 0, startT: 0, moved: false, lastMove: 0,
       twoY: isForcedLandscape() ? -mxs : mys, d0: touchDist(t0, t1), pinch: false,
       s0: viewZoom.s, ox0: viewZoom.ox, oy0: viewZoom.oy,
-      mx0, my0
+      mx0, my0, lastMx: mxs, lastMy: mys
     };
   }
 }, { passive: false });
@@ -1043,20 +1074,9 @@ els.stage.addEventListener('touchmove', ev => {
     }
     return;
   }
-  if (ev.touches.length === 1 && (touchState.mode === 'single' || touchState.mode === 'pan')) {
+  if (ev.touches.length === 1 && touchState.mode === 'single') {
     const t = ev.touches[0];
     if (Math.hypot(t.clientX - touchState.startX, t.clientY - touchState.startY) > 8) touchState.moved = true;
-    if (touchState.mode === 'pan') {
-      // 放大后：单指拖动平移画面，不再移动远端鼠标
-      const now = Date.now();
-      if (now - touchState.lastMove >= 16) {
-        touchState.lastMove = now;
-        const dl = screenDeltaToLocal(t.clientX - touchState.lastX, t.clientY - touchState.lastY);
-        panViewZoom(dl.x, dl.y);
-      }
-      touchState.lastX = t.clientX; touchState.lastY = t.clientY;
-      return;
-    }
     const now = Date.now();
     if (now - touchState.lastMove >= 16) {
       touchState.lastMove = now;
@@ -1085,6 +1105,16 @@ els.stage.addEventListener('touchmove', ev => {
       applyViewZoom();
       return;
     }
+    if (viewZoom.s > 1.02) {
+      // 已放大：双指拖动平移画面；单指仍然是在移动鼠标，永远指向手指所在位置
+      const dx = mx - touchState.lastMx, dy = my - touchState.lastMy;
+      touchState.lastMx = mx; touchState.lastMy = my;
+      if (Math.abs(dx) + Math.abs(dy) > 0.5) {
+        const dl = screenDeltaToLocal(dx, dy);
+        panViewZoom(dl.x, dl.y);
+      }
+      return;
+    }
     const y = isForcedLandscape() ? -mx : my;
     const dy = y - touchState.twoY;
     touchState.twoY = y;
@@ -1095,28 +1125,18 @@ els.stage.addEventListener('touchend', ev => {
   if (!isControllable()) return;
   ev.preventDefault();
   lastTouchPointerAt = Date.now();
-  if ((touchState.mode === 'single' || touchState.mode === 'pan') && !touchState.moved && Date.now() - touchState.startT < 350) {
+  if (touchState.mode === 'single' && !touchState.moved && Date.now() - touchState.startT < 350) {
     const p = toViewCoords(touchState.startX, touchState.startY);
-    const now = Date.now();
-    const isDouble = now - lastTapAt < 320 && Math.hypot(touchState.startX - lastTapX, touchState.startY - lastTapY) < 40;
     if (p) {
-      if (isDouble) {
-        // 双击：未放大时以双击点为中心放大 2.4 倍；已放大时还原为适应屏幕
-        lastTapAt = 0;
-        if (viewZoom.s > 1.02) { resetViewZoom(); toast('画面已还原为适应屏幕'); }
-        else { setViewZoom(3, touchState.startX, touchState.startY); toast('画面已放大 3×：单指拖动查看其他区域，双击或点「缩放」还原'); }
-      } else {
-        sendInput({ action: 'move', ...p });
-        sendTapButton(touchBtnMode);
-        if (touchBtnMode === 'right') { touchBtnMode = 'left'; if (els.tkRight) els.tkRight.classList.remove('active'); }
-        lastTapAt = now; lastTapX = touchState.startX; lastTapY = touchState.startY;
-        // 点按画面不再自动唤起输入法（点哪儿都弹键盘很烦）：只有被控端点了输入框回传 text_focus，或点触屏栏「键盘」按钮才弹
-      }
+      sendInput({ action: 'move', ...p });
+      sendTapButton(touchBtnMode);
+      if (touchBtnMode === 'right') { touchBtnMode = 'left'; if (els.tkRight) els.tkRight.classList.remove('active'); }
+      // 点按画面不自动唤起输入法：只有被控端点了输入框回传 text_focus，或点触屏栏「键盘」按钮才弹
     }
   }
   if (ev.touches.length === 0) touchState.mode = null;
 }, { passive: false });
-
+els.stage.addEventListener('touchcancel', () => { touchState.mode = null; });
 els.ime.addEventListener('compositionstart', () => { composing = true; });
 els.ime.addEventListener('compositionend', () => { composing = false; flushImeText(); });
 els.ime.addEventListener('input', () => { if (!composing) flushImeText(); });
@@ -1193,6 +1213,7 @@ function applyMaxState(on) {
   els.maxBtn.textContent = on ? '还原' : '全屏';
   els.fsExit.classList.toggle('hidden', !on || isTouchClient());
   if (els.tkMax) els.tkMax.textContent = on ? '退出全屏' : '横屏全屏';
+  if (typeof updateOrientButton === 'function') updateOrientButton();
   requestAnimationFrame(fitStage);
   if (on && !isTouchClient()) focusIme();
 }
@@ -1200,38 +1221,42 @@ function exitFullscreenAndUnlock() {
   try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch {}
   try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch {}
 }
-// 横屏锁定：Android Chrome 在全屏下支持；iOS Safari 等不支持时由下面的强制横屏兜底，这里不再弹「请把手机横过来」类误导提示
-function lockLandscape(auto) {
-  if (!isTouchClient()) return Promise.resolve(false);
-  let p = null;
+// 横屏锁定：Android Chrome 只有 HTTPS 安全上下文 + 全屏 + 用户手势内同步调用才生效；
+// 明文 HTTP 手机接入 / iOS Safari / 微信内置等一律失败，由下面的 CSS 旋转兜底（整个会话顺时针转 90°，坐标同步换算）
+function lockLandscapeTry() {
   try {
-    if (screen.orientation && typeof screen.orientation.lock === 'function') p = screen.orientation.lock('landscape');
-  } catch { p = null; }
-  if (p && typeof p.then === 'function') {
-    return p.then(() => {
-      if (auto) toast('已全屏横屏：双击 / 双指捏合放大画面，放大后单指拖动；点底部「退出全屏」还原');
-      return true;
-    }).catch(() => false);
-  }
-  return Promise.resolve(false);
+    if (isTouchClient() && screen.orientation && typeof screen.orientation.lock === 'function') {
+      const p = screen.orientation.lock('landscape');
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+  } catch {}
 }
-// ---------- 强制横屏兜底（peer-v28）：竖屏时把会话旋转 90° 铺满整屏 ----------
-// 手机浏览器（微信内置 / iOS Safari / 拒绝方向锁的 Chrome / 明文 HTTP 访问）里 requestFullscreen + orientation.lock 常常失败，
-// 页面就还是竖着的、远端桌面很小。这里在竖屏且处于控制会话时用 CSS 把会话整体顺时针旋转 90°，
-// 用户把手机横过来就是正常的横屏全屏；屏幕本身转成横向（innerWidth > innerHeight）或退出会话时自动取消。
+// ---------- 横屏 / 竖屏（peer-v37 重写） ----------
+// 竖着拿手机时把 #session 顺时针旋转 90°、宽高互换铺满整屏；手机物理横过来后自动取消；横过来再转回竖屏会自动恢复。
+// autoLandscape=true：竖屏视口时自动转成横屏；点「转竖屏」/「退出全屏」后置 false（回到竖屏普通界面）；
+// 点「转横屏」/「横屏全屏」置回 true。任何时刻都能手动切换。
 let flSig = '';
-let flMuted = false; // 用户主动点「退出全屏」后本次会话不再强制旋转
+let autoLandscape = true;
 function isForcedLandscape() { return document.body.classList.contains('force-landscape'); }
+function isPortraitViewport() { return window.innerHeight > window.innerWidth + 20; }
 // 屏幕坐标位移 → 会话内容自身坐标位移（强制横屏时内容顺时针旋转了 90°）
 function screenDeltaToLocal(dx, dy) {
   return isForcedLandscape() ? { x: dy, y: -dx } : { x: dx, y: dy };
 }
 function flWanted() {
   const s = els.session;
-  return !!(isTouchClient() && s && session && !flMuted && !s.classList.contains('hidden') && document.body.classList.contains('in-session')
-    && window.innerHeight > window.innerWidth + 20);
+  return !!(isTouchClient() && autoLandscape && s && session && !s.classList.contains('hidden')
+    && document.body.classList.contains('in-session') && isPortraitViewport());
 }
-function applyForceLandscape() {
+function updateOrientButton() {
+  const b = els.tkOrient;
+  if (!b) return;
+  const show = isTouchClient() && !!session && isPortraitViewport();
+  b.classList.toggle('hidden', !show);
+  b.textContent = isForcedLandscape() ? '转竖屏' : '转横屏';
+  b.classList.toggle('active', isForcedLandscape());
+}
+function applyForceLandscape(quiet = false) {
   const s = els.session;
   if (!s) return;
   const on = flWanted();
@@ -1245,101 +1270,145 @@ function applyForceLandscape() {
       s.style.setProperty('--fl-h', h + 'px');
     }
   }
-  if (on === cur) { if (on) requestAnimationFrame(fitStage); return; }
-  document.body.classList.toggle('force-landscape', on);
-  if (!on) {
-    s.style.removeProperty('--fl-w');
-    s.style.removeProperty('--fl-h');
-    flSig = '';
+  if (on !== cur) {
+    document.body.classList.toggle('force-landscape', on);
+    if (!on) {
+      s.style.removeProperty('--fl-w');
+      s.style.removeProperty('--fl-h');
+      flSig = '';
+    }
+    try { resetViewZoom(); } catch {}
+    if (on) {
+      try { window.scrollTo(0, 0); } catch {}
+      if (!quiet) toast('已横屏铺满：把手机横过来即为横屏全屏；点底部「转竖屏」可切回竖屏普通界面');
+    }
   }
-  try { resetViewZoom(); } catch {}
+  updateOrientButton();
   requestAnimationFrame(fitStage);
-  if (on) toast('已自动横屏铺满：竖着拿手机时画面已旋转铺满整屏，把手机横过来即为正常横屏全屏；双击 / 双指捏合放大，放大后单指拖动');
 }
-// 进入手机会话时自动全屏并尝试锁定横屏（requestFullscreen 必须在用户点按的手势里触发）
+// 进入横屏全屏：requestFullscreen 与方向锁都在点击手势里同步发起；全屏被拒（HTTP / iOS / 微信）就退化为 CSS 铺满 + 旋转
+function enterLandscapeFullscreen(auto = false) {
+  if (!isTouchClient() || !els.session || !session) return;
+  autoLandscape = true;
+  const req = els.session.requestFullscreen || els.session.webkitRequestFullscreen;
+  let p = null;
+  if (!document.fullscreenElement && req) {
+    try { p = req.call(els.session, { navigationUI: 'hide' }); } catch { p = null; }
+  }
+  lockLandscapeTry(); // 同步调用，部分浏览器要求全屏请求同一手势内；失败就靠 CSS 旋转
+  const settleFallback = () => {
+    // 无论全屏成功与否都进入铺满 + 横屏：修掉「全屏成功了但方向锁失败 → 卡在竖屏」的问题
+    cssMax = true; applyMaxState(true);
+    applyForceLandscape(true);
+    requestAnimationFrame(fitStage);
+  };
+  if (!document.fullscreenElement) {
+    if (p && typeof p.then === 'function') p.then(settleFallback, settleFallback);
+    else settleFallback();
+  }
+  applyForceLandscape(); // 马上先把画面转成横屏（不等全屏结果 / 不依赖锁方向）
+  requestAnimationFrame(fitStage);
+}
+// 进入手机会话时自动全屏并转横屏（requestFullscreen 必须在用户点按的手势里触发）
 function enterMobileTheater(auto) {
   if (!isTouchClient() || !els.session || !session) return;
-  flMuted = false;
-  const req = els.session.requestFullscreen || els.session.webkitRequestFullscreen;
-  const cssFallback = () => { if (session) { cssMax = true; applyMaxState(true); requestAnimationFrame(fitStage); } };
-  if (!document.fullscreenElement && req) {
-    try {
-      const p = req.call(els.session, { navigationUI: 'hide' });
-      // 全屏被拒（权限 / 浏览器限制 / 非安全上下文）时退化为「占满可视区域」的 CSS 全屏，至少把浏览器栏以外的空间都留给画面
-      if (p && typeof p.catch === 'function') p.catch(cssFallback);
-    } catch { cssFallback(); }
-  } else if (!req) {
-    // iOS Safari 等不支持元素全屏：同样用 CSS 占满（添加到主屏幕后可获得真全屏）
-    cssFallback();
-  }
-  // 方向锁定要等全屏生效后再调；随后强制横屏兜底（浏览器拒绝方向锁 / 不进全屏也能横屏显示）
-  setTimeout(() => { lockLandscape(auto); applyForceLandscape(); }, 180);
-  setTimeout(() => { if (session) applyForceLandscape(); }, 700);
-  setTimeout(() => { if (session) applyForceLandscape(); }, 1500);
+  enterLandscapeFullscreen(auto);
+  const recheck = () => { if (session) { applyForceLandscape(true); requestAnimationFrame(fitStage); } };
+  setTimeout(recheck, 300);
+  setTimeout(recheck, 900);
+  setTimeout(recheck, 1600);
 }
 function setMaximized(on) {
   if (!on) {
     cssMax = false;
     exitFullscreenAndUnlock();
-    if (isTouchClient() && session) flMuted = true; // 主动退出全屏：取消强制横屏，回到普通竖屏会话
+    if (isTouchClient() && session) autoLandscape = false; // 主动退出全屏：回到竖屏普通会话
     applyMaxState(false);
-    applyForceLandscape();
-  } else { flMuted = false; applyMaxState(true); }
+    applyForceLandscape(true);
+    updateOrientButton();
+  } else {
+    autoLandscape = true;
+    applyMaxState(true);
+    applyForceLandscape(true);
+    updateOrientButton();
+  }
 }
-async function toggleMaximized() {
+function toggleMaximized() {
   if (!session) return;
-  // 已全屏 / 已 CSS 铺满 / 正在竖屏强制横屏：点一下都是「退出全屏横屏，回到普通竖屏会话」
-  if (document.fullscreenElement || cssMax || isForcedLandscape()) { setMaximized(false); return; }
-  flMuted = false;
-  try {
-    const req = els.session.requestFullscreen || els.session.webkitRequestFullscreen;
-    if (req) {
-      await req.call(els.session, { navigationUI: 'hide' });
-      if (isTouchClient()) await lockLandscape(false);
-      return;
-    }
-  } catch { /* 浏览器拒绝元素全屏：退化为 CSS 全屏（尤其 iOS Safari） */ }
-  cssMax = true; applyMaxState(true);
-  if (isTouchClient()) lockLandscape(false);
-  applyForceLandscape();
+  // 已全屏 / 已 CSS 铺满 / 正在竖屏强制横屏：点一下退出全屏并回到竖屏普通会话
+  if (document.fullscreenElement || cssMax || isForcedLandscape()) {
+    setMaximized(false);
+    toast('已退出全屏横屏，回到竖屏普通界面；再点「横屏全屏」可重新进入');
+    return;
+  }
+  enterLandscapeFullscreen(false);
+}
+// 触屏栏「转横屏 / 转竖屏」按钮：只切换显示方向（含全屏铺满），任何手机浏览器都能用，不依赖方向锁 / 全屏权限
+function toggleOrientation() {
+  if (!session || !isTouchClient()) return;
+  if (!isPortraitViewport()) { toast('手机当前已经是横屏（把手机竖过来后可在竖屏下点「转横屏」）'); return; }
+  if (isForcedLandscape()) {
+    autoLandscape = false;
+    cssMax = false;
+    exitFullscreenAndUnlock();
+    applyMaxState(false);
+    applyForceLandscape(true);
+    updateOrientButton();
+    toast('已转成竖屏：点底部「转横屏」可再转回横屏');
+  } else {
+    autoLandscape = true;
+    enterLandscapeFullscreen(false);
+    updateOrientButton();
+    toast('已转成横屏：把手机横过来即可横屏操作；点底部「转竖屏」可切回竖屏');
+  }
 }
 document.addEventListener('fullscreenchange', () => {
-  if (document.fullscreenElement === els.session) { cssMax = true; applyMaxState(true); }
-  else {
+  if (document.fullscreenElement === els.session) {
+    cssMax = true; applyMaxState(true);
+    if (isTouchClient() && isPortraitViewport()) autoLandscape = true;
+    applyForceLandscape(true);
+  } else {
     cssMax = false; applyMaxState(false);
-    // 触屏：从全屏退出（系统手势 / 返回键 / 点了退出全屏）就是用户想回到竖屏普通会话，不要又旋转强制横屏
-    if (isTouchClient() && session) flMuted = true;
+    // 触屏：从全屏退出（系统手势 / 返回键 / 点了退出全屏）就是用户想回到竖屏普通会话，不要又强制旋转
+    if (isTouchClient() && session) autoLandscape = false;
     try { if (screen.orientation && screen.orientation.unlock) screen.orientation.unlock(); } catch {}
+    applyForceLandscape(true);
   }
-  setTimeout(() => { if (session) applyForceLandscape(); }, 120);
+  setTimeout(() => { if (session) { applyForceLandscape(true); requestAnimationFrame(fitStage); } }, 120);
 });
 els.fsExit.onclick = ev => { ev.stopPropagation(); setMaximized(false); };
-let lastPortrait = window.innerHeight >= window.innerWidth;
+// 防止手机浏览器把整页缩放 / 滑动（页面被缩放后触点坐标会整体偏移，看起来像「鼠标不跟手」）
+document.addEventListener('gesturestart', ev => { if (session || document.body.classList.contains('in-session')) ev.preventDefault(); }, { passive: false });
+document.addEventListener('gesturechange', ev => { if (session || document.body.classList.contains('in-session')) ev.preventDefault(); }, { passive: false });
+document.addEventListener('dblclick', ev => { if (els.stage.contains(ev.target)) ev.preventDefault(); }, { passive: false });
+let lastPortrait = isPortraitViewport();
 window.addEventListener('resize', () => {
-  const portrait = window.innerHeight >= window.innerWidth;
+  const portrait = isPortraitViewport();
   // 竖屏 ↔ 横屏切换：还原缩放，让整块远端桌面重新适应新方向
   if (portrait !== lastPortrait && session) { lastPortrait = portrait; try { resetViewZoom(); } catch {} }
-  applyForceLandscape();
+  applyForceLandscape(true);
+  updateOrientButton();
   requestAnimationFrame(fitStage);
 });
 window.addEventListener('orientationchange', () => {
-  requestAnimationFrame(() => { try { resetViewZoom(); } catch {} applyForceLandscape(); fitStage(); });
+  requestAnimationFrame(() => { try { resetViewZoom(); } catch {} applyForceLandscape(true); updateOrientButton(); fitStage(); });
   // 个别手机浏览器旋转后要过一会儿才把新的 innerWidth/innerHeight 报上来：再兜底检查两次
-  setTimeout(() => { if (session) applyForceLandscape(); }, 260);
-  setTimeout(() => { if (session) { applyForceLandscape(); fitStage(); } }, 700);
+  setTimeout(() => { if (session) { applyForceLandscape(true); fitStage(); } }, 260);
+  setTimeout(() => { if (session) { applyForceLandscape(true); fitStage(); } }, 700);
 });
 // 自动横屏守护：有的手机浏览器旋转屏幕 / 地址栏收起时既不触发 resize 也不触发 orientationchange，
 // 这里监听方向媒体查询、visualViewport，并在会话中定期核对一次，确保「自动横屏」不会莫名其妙失效。
 function installMobileOrientationWatch() {
-  const kick = () => { if (session) { applyForceLandscape(); requestAnimationFrame(fitStage); } };
+  const kick = () => { if (session) { applyForceLandscape(true); updateOrientButton(); requestAnimationFrame(fitStage); } };
   try {
     const mq = window.matchMedia('(orientation: portrait)');
     if (mq && mq.addEventListener) mq.addEventListener('change', () => { setTimeout(kick, 40); setTimeout(kick, 320); });
   } catch {}
   try { if (window.visualViewport) window.visualViewport.addEventListener('resize', kick); } catch {}
   setInterval(() => {
-    if (!session || !isTouchClient()) return;
-    if (flWanted() !== isForcedLandscape()) kick();
+    if (!session) return;
+    if (isTouchClient() && flWanted() !== isForcedLandscape()) kick();
+    else updateOrientButton();
   }, 700);
 }
 installMobileOrientationWatch();
@@ -1966,7 +2035,7 @@ function renderMobileNotice() {
   if (!client.mobile) { box._html = ''; box.innerHTML = ''; return; }
   const nm = (self && self.name) || '这台电脑';
   const html = `📱 <b>手机 = 「${escapeHtml(nm)}」的主控界面（代替这台电脑）</b>：下面的设备列表、连接码、配对关系、中继与安全开关都属于电脑「${escapeHtml(nm)}」，手机只负责显示画面和转发点击 / 键盘，本身不发现、不配对、也不直接连接其他电脑。` +
-    `<br>电脑关机或关闭「手机接入」后手机立即断开。进入控制后自动<b>横屏全屏</b>：双击 / 双指捏合放大，放大后单指拖动查看其他区域。`;
+    `<br>电脑关机或关闭「手机接入」后手机立即断开。进入控制后自动<b>横屏全屏</b>：双指捏合或点「缩放」放大，放大后单指移动鼠标、双指拖动平移画面；触屏栏「转横屏 / 转竖屏」可随时切换横竖屏。`;
   if (box._html === html) return;
   box._html = html;
   box.innerHTML = html;
@@ -2110,14 +2179,14 @@ if (els.touchBar) {
     const tk = btn.dataset.tk;
     if (tk === 'leave') { resetTouchBar(); resetViewZoom(); exitSession(); return; }
     if (tk === 'zoom') {
-      // 循环切换缩放档位：适应 → 1.8× → 2.6× → 3.4× → 适应（放大后单指拖动画面）
+      // 循环切换缩放档位：适应 → 2× → 3× → 4× → 适应（放大后单指移动鼠标，双指拖动平移画面）
       const levels = [1, 2, 3, 4];
       const next = levels.find(v => v > viewZoom.s + 0.05) ?? 1;
-      setViewZoom(next);
       if (next === 1) { resetViewZoom(); toast('画面已还原为适应屏幕'); }
-      else toast(next >= 3 ? `已放大 ${next}×：单指拖动画面，双击或再点「缩放」还原` : `已放大 ${next}×：单指拖动画面`);
+      else { setViewZoom(next); toast(`已放大 ${next}×：单指移动鼠标，双指拖动平移画面；再点「缩放」还原`); }
       return;
     }
+    if (tk === 'orient') { toggleOrientation(); return; }
     if (tk === 'keyboard') {
       if (document.activeElement === els.ime) { try { els.ime.blur(); } catch {} toast('已收起键盘'); }
       else { focusIme(); toast('已唤起键盘，可直接打字（回车 / 退格 / Esc 用上方按钮）；点它可再收起'); }
